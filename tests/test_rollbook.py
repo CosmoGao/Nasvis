@@ -67,10 +67,15 @@ def tool_schema(name, keys):
                     "type": "object",
                     "required": ["name", "type", "id", "fields"],
                     "properties": {
-                        "type": {"const": "service"},
-                        "fields": {"type": "object", "required": ["host_id"]},
+                        "type": {"const": asset_type},
+                        "fields": {"type": "object", "required": required},
                     },
                 }
+                for asset_type, required in (
+                    ("service", ["host_id"]),
+                    ("host", ["kind", "location_id"]),
+                    ("ip", ["address", "host_id"]),
+                )
             ]
         }
     schema = {"type": "object", "properties": properties, "additionalProperties": False}
@@ -154,10 +159,15 @@ class Inventory(Handler):
                 "object_id": target,
                 "action": action,
                 "base_rev": args.get("rev", 0),
+                "diff_json": json.dumps(args.get("object", args.get("patch", {}))),
             }
             item = "change:example"
             s.assets[item] = {"id": item, "type": "change", "rev": 1, "fields": {**fields, **s.override}}
-            return result({"id": item, **({"state": "待确认", "action": action} if name == "create" else {})})
+            receipt = {"id": item, **({"state": "待确认", "action": action} if name == "create" else {})}
+            reply = result({**receipt, **s.receipt})
+            if s.text_override is not None:
+                reply["content"][0]["text"] = s.text_override
+            return reply
         if name == "create":
             value = {**args["object"], "rev": 1}
         else:
@@ -171,10 +181,10 @@ class Inventory(Handler):
                 "id": item,
                 "type": "note",
                 "rev": 1,
-                "fields": {"target_id": target, "body_md": args["body_md"]},
+                "fields": {"target_id": target, "body_md": args["body_md"], "kind": args["kind"], **s.note},
             }
             return result({"id": item})
-        return result(value)
+        return result({**value, **s.receipt})
 
 
 class RollbookTest(unittest.TestCase):
@@ -200,6 +210,7 @@ class RollbookTest(unittest.TestCase):
         }
         s.frames, s.errors, s.override, s.sse = [], {}, {}, False
         s.content, s.role, s.raw_asset = [], "write", None
+        s.receipt, s.note, s.text_override = {}, {}, None
         s.assets = {TARGET: {"type": "service", "id": TARGET, "name": "示例", "rev": 7, "fields": {}}}
         s.tools = [tool_schema(k, v) for k, v in COMMANDS.items()]
         s.secret = uuid.uuid4().hex
@@ -523,6 +534,207 @@ class RollbookTest(unittest.TestCase):
         self.server.override = {"name": "其他"}
         self.invoke("call", "update", json.dumps(EDIT), "--confirm", TARGET, code=1)
         self.assertEqual(len(self.writes()), 1)
+
+    def test_direct_status_must_match_both_receipt_and_readback(self):
+        s = self.server
+        for receipt, current, code in (
+            ("停用", "停用", 1),
+            ("停用", "在用", 1),
+            ("在用", "停用", 1),
+            ("在用", "在用", 0),
+        ):
+            with self.subTest(receipt=receipt, current=current):
+                s.assets[TARGET]["rev"] = 7
+                s.receipt, s.override = {"status": receipt}, {"status": current}
+                args = {**EDIT, "patch": {"status": "active"}}
+                data = self.invoke("call", "update", json.dumps(args), "--confirm", TARGET, code=code)
+                self.assertEqual(self.writes(), [("update", args)])
+                if code:
+                    self.assertIsNone(data)
+                else:
+                    self.assertTrue(data["audit"]["applied"])
+
+    def test_host_create_aliases_and_serialized_json(self):
+        s = self.server
+        s.hello["auth_scope"] = "write"
+        for alias, canonical in (("nas", "NAS"), ("lxc", "LXC"), ("vm", "虚拟机"), ("virtual", "虚拟机")):
+            with self.subTest(alias=alias):
+                target = "host:" + alias
+                fields = {
+                    "kind": alias,
+                    "location_id": "location:demo",
+                    "net_role": "ap",
+                    "resources_json": {"count": 2},
+                }
+                obj = {
+                    "type": "host",
+                    "id": target,
+                    "name": "演示设备",
+                    "fields": fields,
+                    "confidence": "high",
+                    "source": "manual",
+                }
+                actual = {**fields, "kind": canonical, "net_role": "AP"}
+                s.receipt = {"fields": actual, "confidence": "高", "source": "人工"}
+                s.override = {**s.receipt, "fields": {**actual, "resources_json": '{"count":2}'}}
+                data = self.invoke("create", json.dumps(obj), "--confirm", target, "--reason", WHY)
+                self.assertTrue(data["audit"]["applied"])
+                self.assertEqual(self.writes(), [("create", {"object": obj, "reason": WHY, "base_rev": 0})])
+
+    def test_kind_is_specific_to_asset_type(self):
+        s = self.server
+        for target, requested, observed, code in (
+            ("service:demo", "vm", "虚拟机", 1),
+            ("service:demo", "vm", "vm", 0),
+            ("host:demo", "vm", "容器", 1),
+            ("host:demo", "vm", "虚拟机", 0),
+            ("location:demo", "room", "房间", 0),
+            ("endpoint:demo", "direct", "内网直连", 0),
+            ("location:demo", "room", "机柜", 1),
+        ):
+            with self.subTest(target=target, observed=observed):
+                s.assets[target] = {"id": target, "type": target.partition(":")[0], "rev": 7}
+                s.receipt = s.override = {"fields": {"kind": observed}}
+                args = {**EDIT, "id": target, "patch": {"fields": {"kind": requested}}}
+                self.invoke("call", "update", json.dumps(args), "--confirm", target, code=code)
+                self.assertEqual(self.writes(), [("update", args)])
+
+    def test_patch_kind_uses_only_verified_type_specific_schema(self):
+        s = self.server
+        target = "location:demo"
+        s.assets[target] = {"id": target, "type": "location", "rev": 7}
+        args = {**EDIT, "id": target, "patch": {"fields": {"kind": "room"}}}
+        s.override = {"diff_json": {"fields": {"kind": "房间"}}}
+        tools = {item["name"]: item["inputSchema"]["properties"] for item in s.tools}
+        site = {"type": "string", "enum": ["room", "房间", "site", "站点", "desk", "桌面", "rack", "机柜"]}
+        note = {
+            "type": "string",
+            "enum": ["运维笔记", "故障", "决策", "待办", "operations", "incident", "decision", "todo"],
+        }
+        tools["propose_change"]["object"]["oneOf"].append(
+            {"properties": {"type": {"const": "location"}, "fields": {"properties": {"kind": site}}}}
+        )
+        for rule, code in ((note, 0), (site, 0), ({"type": "string", "enum": ["site"]}, 2)):
+            tools["propose_change"]["patch"]["properties"] = {"fields": {"properties": {"kind": rule}}}
+            self.invoke("call", "propose_change", json.dumps(args), code=code)
+            self.assertEqual(len(self.writes()), int(code == 0))
+        tools["propose_change"]["patch"]["properties"] = {"fields": {"properties": {"kind": note}}}
+        s.hello["serverInfo"]["version"] = "v0.15.1"
+        self.invoke("call", "propose_change", json.dumps(args), code=2)
+        self.assertFalse(self.writes())
+
+    def test_proposal_contradictory_receipt_stops_raw_output(self):
+        s = self.server
+        for receipt in ({"state": "已生效"}, {"action": "delete"}, {"applied": True}):
+            with self.subTest(receipt=receipt):
+                s.receipt = receipt
+                self.assertIsNone(self.invoke("call", "propose_change", json.dumps(EDIT), "--raw", code=1))
+                self.assertEqual(self.writes(), [("propose_change", EDIT)])
+
+        s.receipt = {}
+        s.text_override = json.dumps({"id": "change:example", "state": "已生效"})
+        self.assertIsNone(self.invoke("call", "propose_change", json.dumps(EDIT), "--raw", code=1))
+        self.assertEqual(self.writes(), [("propose_change", EDIT)])
+
+    def test_proposal_diff_requires_the_exact_patch(self):
+        s = self.server
+        for diff in (
+            None,
+            "broken",
+            "[]",
+            '{"name":"错误","name":"演示服务"}',
+            {"name": "别的服务"},
+            {**PATCH, "status": "停用"},
+            {},
+        ):
+            with self.subTest(diff=diff):
+                s.override = {"diff_json": diff}
+                self.assertIsNone(self.invoke("call", "propose_change", json.dumps(EDIT), "--raw", code=1))
+                self.assertEqual(self.writes(), [("propose_change", EDIT)])
+        args = {**EDIT, "patch": {"status": "active", "fields": {"owner": "demo"}}}
+        for status, ok in (("在用", True), ("停用", False)):
+            s.override = {"diff_json": json.dumps({"status": status, "fields": {"owner": "demo"}})}
+            reply = self.bridge(("tools/call", {"name": "propose_change", "arguments": args}))[0]
+            self.assertEqual(self.writes(), [("propose_change", args)])
+            if ok:
+                self.assertFalse(reply["result"]["audit"]["applied"])
+            else:
+                self.assertEqual(reply["error"]["code"], -32001)
+
+    def test_proposal_create_allows_only_upstream_defaults_and_exact_values(self):
+        s = self.server
+        obj = {**NEW, "status": "planned"}
+        stored = {
+            **obj,
+            "status": "计划中",
+            "rev": 0,
+            "source": "",
+            "confidence": "",
+            "aliases": None,
+            "tags": None,
+            "created_at": "0001-01-01T00:00:00Z",
+            "updated_at": "0001-01-01T00:00:00Z",
+            "created_by": "",
+            "updated_by": "",
+        }
+        for changes in (
+            {},
+            {"id": TARGET},
+            {"name": "其他"},
+            {"source": "人工"},
+            {"status": "停用"},
+            {"fields": {"host_id": "host:other"}},
+            {"rev": False},
+        ):
+            with self.subTest(changes=changes):
+                s.override = {"diff_json": json.dumps({**stored, **changes})}
+                data = self.invoke(
+                    "propose-create", json.dumps(obj), "--reason", WHY, code=1 if changes else 0
+                )
+                self.assertEqual(len(self.writes()), 1)
+                if changes:
+                    self.assertIsNone(data)
+                else:
+                    self.assertFalse(data["audit"]["applied"])
+
+    def test_ip_proposal_verifies_inferred_network(self):
+        s = self.server
+        fields = {"address": "192.0.2.8", "host_id": "host:demo", "assign": "static"}
+        obj = {"type": "ip", "id": "ip:demo", "name": "示例地址", "fields": fields}
+        network = "network:demo"
+        stored = {**obj, "fields": {**fields, "assign": "静态", "network_id": network}}
+        s.override = {"diff_json": json.dumps(stored)}
+        for cidr, code in (("192.0.2.0/24", 0), ("198.51.100.0/24", 1)):
+            s.assets[network] = {"type": "network", "id": network, "rev": 1, "fields": {"cidr": cidr}}
+            self.invoke("propose-create", json.dumps(obj), "--reason", WHY, code=code)
+            self.assertEqual(self.calls()[-1], ("get_asset", {"id": network}))
+            self.assertEqual(len(self.writes()), 1)
+        obj["fields"]["network_id"] = "network:other"
+        self.invoke("propose-create", json.dumps(obj), "--reason", WHY, code=1)
+        self.assertEqual(self.calls()[-1], ("get_asset", {"id": "change:example"}))
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_note_requires_matching_category(self):
+        s = self.server
+        for requested, observed, code in (
+            ("决策", "故障", 1),
+            ("decision", "故障", 1),
+            ("decision", "决策", 0),
+            ("operations", "运维笔记", 0),
+            ("incident", "故障", 0),
+            ("todo", "待办", 0),
+        ):
+            with self.subTest(requested=requested, observed=observed):
+                s.assets[TARGET]["rev"] = 7
+                s.note = {"kind": observed}
+                data = self.invoke(
+                    "note", TARGET, "已核对", "--kind", requested, "--rev", "7", "--reason", WHY, code=code
+                )
+                self.assertEqual(len(self.writes()), 1)
+                if code:
+                    self.assertIsNone(data)
+                else:
+                    self.assertTrue(data["audit"]["applied"])
 
     def test_errors_and_no_automatic_replay(self):
         for problem, code in [

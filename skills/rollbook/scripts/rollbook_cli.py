@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AUTO-GENERATED — DO NOT EDIT DIRECTLY
-# Source SHA-256: a6efed5d51cbb95e3ec360c726e7584f3bbb8b5012376d91c9d7f38e402d18f9
+# Source SHA-256: 23e65dd9bfe635044b1b43bacf65c39e9dbd0ea0d58abcd0203c8a189176edb9
 from __future__ import annotations
 
 # ---- errors.py ----
@@ -920,10 +920,12 @@ class Service:
 # ---- rollbook.py ----
 """Rollbook 清册。查询、提案与直接写入共用目标校验和写后复核。"""
 
+import ipaddress
 import json
 import re
 import shutil
 import sys
+from copy import deepcopy
 from dataclasses import replace
 from itertools import chain
 from urllib.parse import urlsplit
@@ -938,7 +940,70 @@ TEXT = {"type": "string"}
 OBJECT = {"type": "object"}
 REV = {"type": "integer", "minimum": 1}
 BASE = {"type": "integer", "enum": [0]}
-KINDS = ["运维笔记", "故障", "决策", "待办", "operations", "incident", "decision", "todo"]
+# v0.15.0 只在入参侧转换别名。相同的 kind 在不同资产类型下含义不同。
+NOTE_KINDS = {"operations": "运维笔记", "incident": "故障", "decision": "决策", "todo": "待办"}
+KINDS = [*NOTE_KINDS.values(), *NOTE_KINDS]
+ASSET_ALIASES = {
+    "status": {"active": "在用", "inactive": "停用", "planned": "计划中"},
+    "source": {"manual": "人工", "auto_discovery": "自动发现"},
+    "confidence": {"low": "低", "medium": "中", "high": "高"},
+}
+FIELD_ALIASES = {
+    ("location", "kind"): {"site": "站点", "room": "房间", "rack": "机柜", "desk": "桌面"},
+    ("host", "kind"): {
+        "physical": "物理机",
+        "nas": "NAS",
+        "vm": "虚拟机",
+        "virtual": "虚拟机",
+        "lxc": "LXC",
+        "container": "容器",
+        "network_device": "网络设备",
+        "smart_tv": "智能电视",
+        "game_console": "游戏机",
+        "media_player": "机顶盒与播放器",
+        "audio_device": "音箱与音频设备",
+        "camera_doorbell": "摄像头与门铃",
+        "printer_scanner": "打印与扫描设备",
+        "smart_home_hub": "智能家居中枢与网关",
+        "appliance": "家电",
+        "sensor_controller": "传感器与控制器",
+        "other_device": "其他设备",
+    },
+    ("endpoint", "kind"): {
+        "direct": "内网直连",
+        "reverse_proxy": "反向代理",
+        "cloudflare_tunnel": "Cloudflare Tunnel",
+        "navigation_card": "导航页卡片",
+    },
+    ("note", "kind"): NOTE_KINDS,
+    ("host", "net_role"): {
+        "modem": "光猫",
+        "main_router": "主路由",
+        "secondary_router": "旁路由",
+        "switch": "交换机",
+        "ap": "AP",
+    },
+    ("ip", "assign"): {"static": "静态", "dhcp_reservation": "DHCP保留", "dynamic": "动态"},
+    ("uplink", "public_ipv4"): {
+        "none_or_cgnat": "无或CGNAT",
+        "dynamic_public": "动态公网",
+        "static_public": "固定公网",
+        "unverified": "待核实",
+    },
+}
+# 创建提案存储待审批的完整对象。未提交的可选字段和审计字段会带上零值。
+CREATE_DEFAULTS = {
+    "aliases": None,
+    "tags": None,
+    "status": "",
+    "source": "",
+    "confidence": "",
+    "rev": 0,
+    "created_by": "",
+    "updated_by": "",
+    "created_at": "0001-01-01T00:00:00Z",
+    "updated_at": "0001-01-01T00:00:00Z",
+}
 ASSET_ID = re.compile(r"[a-z]+:[\w.-]+(?::[\w.-]+)*")
 SECRET_MARKER = re.compile(r"(?i)rbk_[\w-]+|(?:cookie|credentials?)[\"']?\s*[:=][^\r\n]*")
 SHORTCUTS = {
@@ -1487,6 +1552,12 @@ class RollbookService(Service):
     def check_call(self, name, arguments):
         self.require_access(name)
         schema = self.tools_by_name[name]["inputSchema"]
+        if "kind" in arguments.get("patch", {}).get("fields", {}) and release_version(
+            self.mcp.server["serverInfo"]["version"]
+        ) == (0, 15, 0):
+            catalog = self.tools_by_name.get("propose_change", self.tools_by_name.get("create", {}))
+            objects = catalog.get("inputSchema", {}).get("properties", {}).get("object", {})
+            schema = typed_patch_schema(schema, objects, arguments["id"].partition(":")[0])
         if arguments.keys() - schema["properties"].keys() or not schema_matches(arguments, schema):
             raise Failure(Exit.CONFIG, "参数与上游 Schema 不匹配，请重新查看 describe")
 
@@ -1515,6 +1586,42 @@ class RollbookService(Service):
         if current["rev"] != arguments["rev"]:
             raise Failure(Exit.CONFLICT, "rev 与清册不符，重新读取并核对差异后再决定")
 
+    def verify_diff(self, target, action, arguments, diff):
+        if isinstance(diff, str):
+            diff = stored_json(diff)
+        if not isinstance(diff, dict):
+            raise Failure(Exit.SERVICE, "提案缺少有效差异")
+        expected = expected_change(target, arguments)
+        if action == "create":
+            for key, default in CREATE_DEFAULTS.items():
+                if key in diff and key not in expected:
+                    expected[key] = default
+            # v0.15.0 会补全 IP 所属网段。显式指定的网段仍须严格相等。
+            fields = expected["fields"]
+            if (
+                target.startswith("ip:")
+                and "network_id" not in fields
+                and isinstance(diff.get("fields"), dict)
+            ):
+                network = diff["fields"].get("network_id")
+                if (
+                    not isinstance(network, str)
+                    or not network.startswith("network:")
+                    or not ASSET_ID.fullmatch(network)
+                ):
+                    raise Failure(Exit.SERVICE, "提案缺少自动匹配的网段")
+                record = self.asset(network)
+                try:
+                    if ipaddress.ip_address(fields["address"]) not in ipaddress.ip_network(
+                        record["fields"]["cidr"]
+                    ):
+                        raise ValueError
+                except (KeyError, TypeError, ValueError):
+                    raise Failure(Exit.SERVICE, "提案中的自动匹配网段与请求地址不符") from None
+                fields["network_id"] = network
+        if not same_json(diff, expected):
+            raise Failure(Exit.SERVICE, "提案实际差异与请求不符")
+
     def verify_write(self, name, target, arguments, receipt):
         if not isinstance(receipt, dict) or not isinstance(receipt.get("id"), str):
             raise Failure(Exit.SERVICE, "缺少写入回执")
@@ -1522,8 +1629,15 @@ class RollbookService(Service):
         base = arguments.get("rev", 0)
         if name == "propose_change" or (name == "create" and receipt.get("state") == "待确认"):
             action = arguments.get("action", "create" if name == "create" else "update")
+            asset_type = target.partition(":")[0]
             if not ASSET_ID.fullmatch(identity) or not identity.startswith("change:"):
                 raise Failure(Exit.SERVICE, "缺少有效提案号")
+            if (
+                receipt.keys() - {"id", "state", "action"}
+                or receipt.get("state", "待确认") != "待确认"
+                or receipt.get("action", action) != action
+            ):
+                raise Failure(Exit.SERVICE, "提案回执与待确认动作不符")
             change = self.asset(identity).get("fields", {})
             if (
                 not isinstance(change, dict)
@@ -1532,8 +1646,11 @@ class RollbookService(Service):
                 or type(change.get("base_rev")) is not int
                 or change["base_rev"] != base
                 or change.get("state") != "待确认"
+                or change.get("object_type", asset_type) != asset_type
+                or change.get("reason", arguments["reason"]) != arguments["reason"]
             ):
-                raise Failure(Exit.SERVICE, "提案目标、修订或审批状态不符")
+                raise Failure(Exit.SERVICE, "提案目标、修订、依据或审批状态不符")
+            self.verify_diff(target, action, arguments, change.get("diff_json"))
             return {"target": target, "change_id": identity, "state": "待确认", "applied": False}
         if "state" in receipt and receipt["state"] != "已生效":
             raise Failure(Exit.SERVICE, "上游未确认写入已生效")
@@ -1545,6 +1662,7 @@ class RollbookService(Service):
                 not isinstance(fields, dict)
                 or fields.get("target_id") != target
                 or fields.get("body_md") != arguments["body_md"]
+                or fields.get("kind") != canonical_value(arguments["kind"], NOTE_KINDS)
             ):
                 raise Failure(Exit.SERVICE, "笔记与请求不符")
         elif (
@@ -1562,14 +1680,10 @@ class RollbookService(Service):
         ):
             raise Failure(Exit.SERVICE, "核实时间与回执不符")
         if name in ("create", "update"):
-            desired = arguments.get("object", arguments.get("patch"))
-            for key, value in desired.items():
-                if key == "fields":
-                    for field in value:
-                        if not same_field(receipt.get(key), current.get(key), field, value[field]):
-                            raise Failure(Exit.SERVICE, "复查时业务字段与回执不符")
-                elif not same_field(receipt, current, key, value):
-                    raise Failure(Exit.SERVICE, "复查时资产与回执不符")
+            expected = expected_change(target, arguments)
+            for record in (receipt, current):
+                if not matches_asset(record, expected):
+                    raise Failure(Exit.SERVICE, "回执或回读的资产字段与请求不符")
         return {"target": target, "id": identity, "state": "已生效", "applied": True, "rev": current["rev"]}
 
     def execute(self, name, arguments, operation):
@@ -1595,7 +1709,7 @@ class RollbookService(Service):
         self.warn(operation.impact)
         try:
             packet = self.mcp.call(name, wire, raw=True)
-            receipt = packet["result"].get("structuredContent")
+            receipt = write_receipt(packet["result"])
             audit = self.verify_write(name, target, arguments, receipt)
         except Failure:
             self.warn("未能确认结果，请先查 changes 与目标现状，勿自动重放")
@@ -1615,32 +1729,112 @@ class RollbookService(Service):
         }
 
 
-def same_field(receipt, current, key, requested):
-    if (
-        not isinstance(receipt, dict)
-        or not isinstance(current, dict)
-        or key not in receipt
-        or key not in current
-    ):
+def typed_patch_schema(schema, objects, asset_type):
+    # v0.15.0 把各类型的同名字段合入 patch，kind 可能被另一类资产的整组枚举覆盖。
+    # 只识别已知的完整枚举，且必须在本次发现的 object 分支中核实目标类型的声明。
+    try:
+        kind = schema["properties"]["patch"]["properties"]["fields"]["properties"]["kind"]
+        enum = kind.get("enum")
+        if kind.get("type") != "string" or not isinstance(enum, list):
+            return schema
+        known = {
+            typ: set(mapping) | set(mapping.values())
+            for (typ, field), mapping in FIELD_ALIASES.items()
+            if field == "kind"
+        }
+        if set(enum) not in known.values() or set(enum) == known.get(asset_type):
+            return schema
+        branches = [
+            b["properties"] for b in objects["oneOf"] if b["properties"]["type"]["const"] == asset_type
+        ]
+        if len(branches) != 1:
+            return schema
+        specific = branches[0]["fields"]["properties"]["kind"]
+        if (
+            specific.get("type") != "string"
+            or set(specific.get("enum", ())) != known.get(asset_type, set())
+            or specific.keys() - {"type", "description", "enum"}
+        ):
+            return schema
+    except (AttributeError, KeyError, TypeError):
+        return schema
+    checked = deepcopy(schema)
+    rule = checked["properties"]["patch"]["properties"]["fields"]["properties"]["kind"]
+    if "enum" in specific:
+        rule["enum"] = specific["enum"]
+    else:
+        del rule["enum"]
+    return checked
+
+
+def canonical_value(value, aliases):
+    return aliases.get(value.lower(), value) if isinstance(value, str) else value
+
+
+def expected_change(target, arguments):
+    asset_type = target.partition(":")[0]
+    requested = arguments.get("object", arguments.get("patch", {}))
+    expected = {k: canonical_value(v, ASSET_ALIASES.get(k, {})) for k, v in requested.items()}
+    if "fields" in requested:
+        expected["fields"] = {
+            k: canonical_value(v, FIELD_ALIASES.get((asset_type, k), {}))
+            for k, v in requested["fields"].items()
+        }
+    return expected
+
+
+def same_json(actual, expected):
+    # Python 的 True == 1，不能据此确认修订或嵌套字段。
+    if type(actual) is not type(expected):
         return False
-    # 上游将部分英文枚举别名转换为中文。其余字段还需与请求一致。
-    normalized = {"status", "source", "confidence", "kind", "assign", "net_role", "public_ipv4"}
-    if requested != receipt[key] and not (
-        key in normalized
-        and isinstance(requested, str)
-        and requested.isascii()
-        and isinstance(receipt[key], str)
-        and not receipt[key].isascii()
-    ):
-        return False
-    # 数据库重读的 JSON 业务字段可能是序列化文本。
-    value = current[key]
-    if key.endswith("_json") and isinstance(value, str) and isinstance(receipt[key], (list, dict)):
-        try:
-            value = json.loads(value)
-        except ValueError:
+    if isinstance(actual, dict):
+        return actual.keys() == expected.keys() and all(same_json(actual[k], v) for k, v in expected.items())
+    if isinstance(actual, list):
+        return len(actual) == len(expected) and all(same_json(a, b) for a, b in zip(actual, expected))
+    return actual == expected
+
+
+def stored_json(text):
+    try:
+        return json.loads(text, object_pairs_hook=unique_fields)
+    except (ValueError, Failure):
+        raise Failure(Exit.SERVICE, "无法核实上游返回的 JSON 字段") from None
+
+
+def write_receipt(result):
+    receipt = result.get("structuredContent")
+    # v0.15.0 在文本中也返回同一份 JSON。原始输出不能带出另一份相互矛盾的回执。
+    if "content" in result:
+        items = result["content"]
+        if (
+            not isinstance(items, list)
+            or len(items) != 1
+            or not isinstance(items[0], dict)
+            or items[0].get("type") != "text"
+            or not isinstance(items[0].get("text"), str)
+            or not same_json(stored_json(items[0]["text"]), receipt)
+        ):
+            raise Failure(Exit.SERVICE, "写入文本与结构化回执不符")
+    return receipt
+
+
+def matches_asset(record, expected):
+    for key, value in expected.items():
+        if key != "fields":
+            if key not in record or not same_json(record[key], value):
+                return False
+            continue
+        fields = record.get("fields")
+        if not isinstance(fields, dict) or value.keys() - fields.keys():
             return False
-    return value == receipt[key]
+        for field, requested in value.items():
+            actual = fields[field]
+            # 资产回读时，数据库中的 JSON 业务字段可为序列化文本。
+            if field.endswith("_json") and isinstance(actual, str) and isinstance(requested, (list, dict)):
+                actual = stored_json(actual)
+            if not same_json(actual, requested):
+                return False
+    return True
 
 
 if __name__ == "__main__":
