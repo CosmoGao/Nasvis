@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AUTO-GENERATED — DO NOT EDIT DIRECTLY
-# Source SHA-256: 806c7acd03a4042519ff74b59d000c7894746af505ef62236ab9af3b0a72de1c
+# Source SHA-256: f0b2d29f503ad22404c94849e536e55cf4c75a3fa8d898bdf4fa8e8028cd076d
 from __future__ import annotations
 
 # ---- errors.py ----
@@ -1124,6 +1124,43 @@ def unique_object(pairs):
     return result
 
 
+def deck_payload(result):
+    """v0.3 将对象放在唯一的文本块中，拒绝重复键和相互矛盾的结果。"""
+    content = result.get("content")
+    try:
+        if not isinstance(content, list) or len(content) != 1 or content[0]["type"] != "text":
+            raise ValueError
+        payload = json.loads(content[0]["text"], object_pairs_hook=unique_object)
+        if not isinstance(payload, dict):
+            raise TypeError
+        if result.get("structuredContent", payload) != payload:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return None
+    return payload
+
+
+DECK_CONFLICTS = {
+    "upstream_rate_limited": "上游限流，请暂停请求并等待限流解除",
+    "job_already_running": "同步任务已在运行，请先用 sync-summary 核实已有任务",
+    "snapshot_already_running": "快照任务已在运行，请先用 insights 核实已有任务",
+}
+
+
+def deck_check_conflict(packet):
+    """在公共 MCP 层收起错误正文前，仅按结构化错误码分类。"""
+    result, error = packet.get("result"), packet.get("error")
+    if isinstance(error, dict) and error.get("code") == -32603:
+        detail = error.get("data")
+    elif "error" not in packet and isinstance(result, dict) and result.get("isError") is True:
+        detail = (deck_payload(result) or {}).get("error")
+    else:
+        return
+    code = detail.get("code") if isinstance(detail, dict) else None
+    if isinstance(code, str) and code in DECK_CONFLICTS:
+        raise Failure(Exit.CONFLICT, f"{code}，{DECK_CONFLICTS[code]}")
+
+
 class DeckHttp(HttpClient):
     """健康探测不携带凭据，拒绝意外会话和有歧义的协议帧。"""
 
@@ -1141,7 +1178,15 @@ class DeckHttp(HttpClient):
             return None
 
         kwargs["decode"] = decode
-        return super().request(method, path, data, **kwargs)
+        packet = super().request(method, path, data, **kwargs)
+        if (
+            kwargs.get("rpc") == "tools/call"
+            and isinstance(packet, dict)
+            and packet.get("jsonrpc") == "2.0"
+            and packet.get("id") == json.loads(data)["id"]
+        ):
+            deck_check_conflict(packet)
+        return packet
 
 
 class DeckMcp(McpClient):
@@ -1387,17 +1432,9 @@ class DeckService(Service):
 
         # v0.3 的握手没有 scope。只读状态返回实际主体，不能用工具数或注解代替。
         packet = self.mcp.call(STATUS, {}, raw=True)
-        content = packet["result"].get("content")
-        try:
-            if not isinstance(content, list) or len(content) != 1 or content[0]["type"] != "text":
-                raise ValueError
-            status = json.loads(content[0]["text"], object_pairs_hook=unique_object)
-            if not isinstance(status, dict):
-                raise TypeError
-            if packet["result"].get("structuredContent", status) != status:
-                raise ValueError
-        except (KeyError, TypeError, ValueError):
-            raise Failure(Exit.SERVICE, "无法核实唯一的 115Deck 状态结果") from None
+        status = deck_payload(packet["result"])
+        if status is None:
+            raise Failure(Exit.SERVICE, "无法核实唯一的 115Deck 状态结果")
         if deck_version(status.get("version")) != version:
             raise Failure(Exit.CONFIG, "115Deck 状态与握手版本不一致")
         deck_health(status)
@@ -1538,6 +1575,23 @@ class DeckService(Service):
             return plan
         return self.execute(name, arguments, op)
 
+    def check_submission(self, result, expected):
+        # MCP 正常返回只说明请求已处理，受理与否以逐条提交统计为准。
+        payload = deck_payload(result) or {}
+        submitted, failed = payload.get("submitted_count"), payload.get("failed_count")
+        advice = "请用 offline 逐项复核，禁止整批重发"
+        if (
+            type(submitted) is not int
+            or type(failed) is not int
+            or min(submitted, failed) < 0
+            or submitted + failed != expected
+        ):
+            raise Failure(Exit.SERVICE, f"无法核实离线任务受理数量，{advice}")
+        if submitted == 0:
+            raise Failure(Exit.SERVICE, f"离线任务全部被拒绝，失败 {failed} 项。{advice}")
+        if failed:
+            self.warn(f"离线任务部分受理，已受理 {submitted} 项，失败 {failed} 项。{advice}")
+
     def execute(self, name, arguments, operation):
         # 长连接也重新读取实际授权，避免同一进程沿用旧的 operate 或下载卷状态。
         tools = self.discover()
@@ -1556,7 +1610,11 @@ class DeckService(Service):
             raise Failure(Exit.SAFETY, "未核实独立且可写的 /downloads 卷，停止补全下载")
         if operation.level == "L1":
             self.warn(operation.impact)
-        return super().execute(name, arguments, operation)
+        response = super().execute(name, arguments, operation)
+        if name == OFFLINE:
+            expected = len(arguments["urls"]) if "urls" in arguments else 1
+            self.check_submission(response["result"] if self.args.raw else response, expected)
+        return response
 
 
 if __name__ == "__main__":

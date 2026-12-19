@@ -71,6 +71,17 @@ def content(value):
     return {"content": [{"type": "text", "text": json.dumps(value)}]}
 
 
+def submission(submitted, failed):
+    return {
+        "submitted_count": submitted,
+        "failed_count": failed,
+        "tasks": [
+            {"id": f"task-{i}", "status": "submitted" if i < submitted else "failed"}
+            for i in range(submitted + failed)
+        ],
+    }
+
+
 def request_line(method, params, seq=1):
     return json.dumps({"jsonrpc": "2.0", "id": seq, "method": method, "params": params}) + "\n"
 
@@ -111,6 +122,9 @@ class DeckHandler(Handler):
             packet["result"] = content(s.status)
             if s.revoke:
                 s.status["auth"]["scopes"] = ["read"]
+        elif key == OFFLINE:
+            args = frame["params"]["arguments"]
+            packet["result"] = content(submission(len(args["urls"]) if "urls" in args else 1, 0))
         else:
             packet["result"] = content({"accepted": True})
         self.reply(200, packet, headers, s.sse)
@@ -442,6 +456,99 @@ class DeckTest(unittest.TestCase):
         self.assertNotIn(DOWNLOAD, self.seen())
         self.invoke(*WRITE[OFFLINE][0])
         self.assertEqual(self.seen().count(OFFLINE), 1)
+
+    def test_offline_batch_result_and_no_replay(self):
+        self.scope(True)
+        s = self.server
+        args = {"account_id": "a", "urls": [LINK, LINK + "2"]}
+        shortcut = ["offline-submit", "a", "--link", LINK, "--link", LINK + "2"]
+        target = self.invoke(*shortcut, *BATCH, "--dry-run")["target"]
+        for raw, cmd in ((False, shortcut), (True, ["call", OFFLINE, json.dumps(args), "--raw"])):
+            for accepted in (0, 1, 2):
+                with self.subTest(raw=raw, accepted=accepted):
+                    s.calls.clear()
+                    payload = submission(accepted, 2 - accepted)
+                    payload["tasks"][1]["error_message"] = s.secret + " " + LINK
+                    s.results[OFFLINE] = content(payload)
+                    reply = self.invoke(*cmd, *BATCH, "--confirm", target, code=0 if accepted else 1)
+                    self.assertEqual(self.seen().count(OFFLINE), 1)
+                    self.assertNotIn(LINK, str(reply) + self.diagnostic)
+                    if not accepted:
+                        self.assertIsNone(reply)
+                        self.assertIn("全部被拒绝", self.diagnostic)
+                        continue
+                    result = reply["result"] if raw else reply
+                    summary = json.loads(result["content"][0]["text"])
+                    self.assertEqual(summary["submitted_count"], accepted)
+                    self.assertEqual(summary["failed_count"], 2 - accepted)
+                    self.assertEqual([t["id"] for t in summary["tasks"]], ["task-0", "task-1"])
+                    if accepted == 1:
+                        self.assertIn("部分受理", self.diagnostic)
+                        self.assertIn("逐项复核", self.diagnostic)
+                        self.assertIn("禁止整批重发", self.diagnostic)
+                    else:
+                        self.assertNotIn("部分受理", self.diagnostic)
+
+    def test_offline_rejection_and_unverifiable_counts(self):
+        self.scope(True)
+        s = self.server
+        s.results[OFFLINE] = content(submission(0, 1))
+        reply = self.invoke("stdio", stdin=call_line(OFFLINE, {"account_id": "a", "url": LINK}))[0]
+        self.assertEqual(reply["error"]["code"], -32001)
+        self.assertIn("全部被拒绝", reply["error"]["message"])
+        self.assertEqual(self.seen().count(OFFLINE), 1)
+        for payload in (
+            {},
+            {"submitted_count": True, "failed_count": 0},
+            {"submitted_count": 2, "failed_count": -1},
+            {"submitted_count": 1, "failed_count": 1},
+        ):
+            s.calls.clear()
+            s.results[OFFLINE] = content(payload)
+            self.invoke(*WRITE[OFFLINE][0], code=1)
+            self.assertIn("无法核实", self.diagnostic)
+            self.assertEqual(self.seen().count(OFFLINE), 1)
+
+    def test_structured_mcp_conflicts_all_entries(self):
+        self.scope(True)
+        s = self.server
+        for name, label, hint in (
+            ("deck_list_remote_dirs", "upstream_rate_limited", "限流"),
+            (SYNC, "job_already_running", "sync-summary"),
+            ("deck_start_snapshot", "snapshot_already_running", "insights"),
+        ):
+            shortcut, args = (READ if name in READ else WRITE)[name]
+            error = {"code": label, "message": s.secret}
+            s.results[name] = {**content({"error": error}), "isError": True}
+            for cmd in (shortcut, ["call", name, json.dumps(args), "--raw"]):
+                s.calls.clear()
+                self.invoke(*cmd, code=6)
+                self.assertIn(hint, self.diagnostic)
+                self.assertIn(label, self.diagnostic)
+                self.assertEqual(self.seen().count(name), 1)
+            s.calls.clear()
+            reply = self.invoke("stdio", stdin=call_line(name, args))[0]
+            self.assertEqual(reply["error"]["code"], -32006)
+            self.assertIn(hint, reply["error"]["message"])
+            self.assertEqual(self.seen().count(name), 1)
+            s.calls.clear()
+            s.rpc_errors[name] = {"code": -32603, "data": error}
+            self.invoke(*shortcut, code=6)
+            self.assertEqual(self.seen().count(name), 1)
+
+    def test_conflict_codes_in_text_are_not_authoritative(self):
+        self.scope(True)
+        s = self.server
+        s.sse = True
+        detail = {"code": "internal_error", "message": "job_already_running"}
+        s.results[SYNC] = {**content({"error": detail}), "isError": True}
+        self.invoke("sync-trigger", "j", code=1)
+        detail["code"] = "job_already_running"
+        s.results[SYNC] = content({"error": detail})
+        self.invoke("sync-trigger", "j")
+        s.results[SYNC]["isError"] = True
+        self.invoke("sync-trigger", "j", code=6)
+        self.assertEqual(self.seen().count(SYNC), 3)
 
     def test_permission_and_conflict_zero_retries(self):
         self.scope(True)

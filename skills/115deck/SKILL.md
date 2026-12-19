@@ -114,6 +114,10 @@ python3 scripts/deck115_cli.py offline-submit demo --link https://queue.example.
 
 - `409 upstream_auth_expired` 提示管理员在 115Deck WebUI 扫码续期。
   `429 risk_circuit_open` 立即停止，等待风控窗口结束。两者退出码均为 6，不自动重试。
+- `upstream_rate_limited` 时暂停请求。`job_already_running` 和 `snapshot_already_running`
+  分别用 `sync-summary` 和 `insights` 核实已有任务。三者均返回 6，桥接返回 `-32006`，不重试。
+- 离线提交须核对 `submitted_count` 和 `failed_count`。全部拒绝或计数无法核实时返回 1，
+  桥接返回 `-32001`。部分受理时返回 0 并提示失败数，按任务 ID 用 `offline` 逐项复核，禁止整批重发。
 - 任务提交后依据批次或任务 ID 查询结果。超时、冲突或失败先核实原任务，禁止盲目重发。
   不把提交成功当成完成，不因命名异常自动改名，不用其他接口绕过服务。
 - 避免携带签名、口令或访问令牌的链接。输出已脱敏，仍须人工复核自由文本、文件名及路径。
