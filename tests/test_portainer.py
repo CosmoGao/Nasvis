@@ -27,6 +27,8 @@ ENGINE = API + "/7/docker"
 APP = ENGINE + "/containers/demo"
 CID = "a" * 64
 STACK_PATH = "/api/stacks/4"
+VOLUME_NAME = "suite_state"
+VOLUME_PATH = ENGINE + "/volumes/" + VOLUME_NAME
 
 
 def frame(stream, chunk):
@@ -90,6 +92,15 @@ class PortainerTest(unittest.TestCase):
         self.answer(API, [self.endpoint])
         self.answer("/api/system/status", {"Version": "2.33.7", "InstanceID": self.hidden})
         self.answer(ENGINE + "/version", {"Version": "28.0.0"})
+        self.answer(ENGINE + "/info", {"Swarm": {"LocalNodeState": "inactive"}})
+        self.volume = {
+            "Name": VOLUME_NAME,
+            "Driver": "local",
+            "Options": None,
+            "Scope": "local",
+            "Labels": {"com.docker.compose.project": "suite", "com.docker.compose.volume": "state"},
+        }
+        self.answer(VOLUME_PATH, self.volume)
         self.container = {
             "Id": CID,
             "Name": "/demo",
@@ -120,11 +131,11 @@ class PortainerTest(unittest.TestCase):
     def file(self, content):
         self.answer(STACK_PATH + "/file", {"StackFileContent": content})
 
-    def invoke(self, *args, code=0):
+    def invoke(self, *args, code=0, compact=True):
         self.calls.clear()
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            result = self.client.main(["--compact", *args])
+            result = self.client.main(["--compact", *args] if compact else list(args))
         for secret in (self.hidden, self.key):
             self.assertNotIn(secret, out.getvalue() + err.getvalue(), "输出包含敏感内容")
         self.assertEqual(result, code, err.getvalue())
@@ -137,7 +148,8 @@ class PortainerTest(unittest.TestCase):
         if code and "doctor" not in args:
             self.assertFalse(out.getvalue())
             return None
-        self.assertEqual(len(out.getvalue().splitlines()), 1)
+        if compact:
+            self.assertEqual(len(out.getvalue().splitlines()), 1)
         return json.loads(out.getvalue())
 
     def paths(self):
@@ -254,6 +266,53 @@ class PortainerTest(unittest.TestCase):
             self.assertEqual(len(self.invoke(name)), 1)
             self.assertEqual(self.paths(), [("GET", API), ("GET", ENGINE + "/" + route)])
 
+    def test_swarm_and_compose_discovery(self):
+        swarm = {"Type": 1, "SwarmId": "cluster-a", "EndpointId": 7, "Id": 5}
+        self.answer(
+            "/api/stacks", [self.stack, swarm, dict(swarm, EndpointId=8, Id=6), dict(swarm, EndpointId=None)]
+        )
+        self.answer(ENGINE + "/info", {"Swarm": {"LocalNodeState": "active", "Cluster": {"ID": "cluster-a"}}})
+        items = self.invoke("stacks", "--endpoint", "7")
+        self.assertEqual([item["Id"] for item in items], [4, 5])
+        self.assertEqual(self.paths(), [("GET", API), ("GET", ENGINE + "/info"), ("GET", "/api/stacks")])
+        self.assertEqual(
+            json.loads(self.calls[-1][2]["filters"][0]), {"EndpointID": 7, "SwarmID": "cluster-a"}
+        )
+        self.answer(ENGINE + "/info", {"Swarm": {"LocalNodeState": "active", "ControlAvailable": False}})
+        self.assertEqual(self.invoke("stacks"), items)
+        self.assertEqual(self.calls[-1][2], {})
+
+    def test_interleaved_frames_keep_stream_boundaries(self):
+        for channel in (1, 2):
+            for prefix, value in (
+                (b"DB_PASS=", self.hidden.encode()),
+                (b"DB_PA", b"SS=" + self.hidden.encode()),
+                (self.key[:10].encode(), self.key[10:].encode()),
+            ):
+                body = (
+                    frame(channel, prefix) + frame(3 - channel, b"notice\n") + frame(channel, value + b"\n")
+                )
+                self.answer(APP + "/logs", body)
+                for flags in ([], ["--raw"]):
+                    self.assertEqual(
+                        self.invoke("container-logs", "demo", *flags, compact=bool(flags))["logs"], MASK
+                    )
+        self.answer(
+            APP + "/logs",
+            frame(1, b"ready\nDB_PA")
+            + frame(1, b"SS=" + self.hidden.encode() + b"\n")
+            + frame(2, b"notice\n"),
+        )
+        self.assertEqual(self.invoke("container-logs", "demo")["logs"], "ready\n" + MASK + "\nnotice")
+
+    def test_multiline_secret_not_exposed(self):
+        for indicator in ("|-", "|+", ">-", ">2+", "|2- # text"):
+            self.answer(APP + "/logs", f"password: {indicator}\n  {self.hidden}\n".encode())
+            self.assertEqual(self.invoke("container-logs", "demo", compact=False)["logs"], MASK)
+        body = frame(2, b"password: begin\n") + frame(1, b"notice\n") + frame(2, b"  " + self.hidden.encode())
+        self.answer(APP + "/logs", body)
+        self.assertEqual(self.invoke("container-logs", "demo", "--raw")["logs"], MASK)
+
     def test_logs_split_frames_utf8_and_boundaries(self):
         # 第二个帧头分布在两个 64 KiB 读取块，中文和敏感字段也跨帧。
         content = "日志\n".encode()
@@ -333,6 +392,7 @@ class PortainerTest(unittest.TestCase):
             {"Binds": ["/:/app:ro"]},
             {"Binds": ["/data/..:/app"]},
             {"Binds": ["C:\\:D:\\app"]},
+            {"Binds": ["C:/:D:/app"]},
             {"Mounts": [{"Type": "bind", "Source": "/"}]},
             {"Mounts": [{"Type": "bind", "Source": "C:\\"}]},
             {"Mounts": [{"Type": "volume", "VolumeOptions": {"DriverConfig": {"Name": "custom"}}}]},
@@ -342,6 +402,64 @@ class PortainerTest(unittest.TestCase):
             self.container["HostConfig"] = {"Privileged": False, **host}
             self.invoke("container-restart", "demo", code=4)
             self.assertEqual(self.paths(), [("GET", API), ("GET", APP + "/json")])
+
+    def test_volume_source_rechecked_before_writes(self):
+        self.container["Mounts"] = [
+            {"Type": "volume", "Driver": "local", "Name": VOLUME_NAME, "Source": "/example/state/_data"}
+        ]
+        self.container["HostConfig"]["Binds"] = [VOLUME_NAME + ":/data:rw"]
+        revision = self.invoke("stack-redeploy", "4", "--dry-run")["revision"]
+        self.assertEqual(self.paths()[-1], ("GET", VOLUME_PATH))
+        self.volume["Options"] = {"type": "none", "o": "bind", "device": "/"}
+        for args in (
+            ("container-start", "demo"),
+            ("container-restart", "demo"),
+            ("stack-start", "4"),
+            ("stack-redeploy", "4", "--revision", revision),
+            ("stack-redeploy", "4", "--dry-run"),
+        ):
+            with self.subTest(command=args[0]):
+                self.invoke(*args, code=4)
+                self.assertEqual(self.paths()[-1], ("GET", VOLUME_PATH))
+                self.assertTrue(all(call[0] == "GET" for call in self.calls))
+        self.volume.update(Options={}, CreatedAt="changed")
+        self.invoke("stack-redeploy", "4", "--revision", revision, code=6)
+        self.assertTrue(all(call[0] == "GET" for call in self.calls))
+        action = ENGINE + "/containers/" + CID + "/restart"
+        self.answer(action, b"", 204, "POST")
+        self.invoke("container-restart", "demo")
+        self.assertEqual(
+            self.paths(), [("GET", API), ("GET", APP + "/json"), ("GET", VOLUME_PATH), ("POST", action)]
+        )
+
+    def test_unknown_volume_source_is_not_trusted(self):
+        for change in (
+            {"Driver": "custom"},
+            {"Name": "other"},
+            {"Scope": "global"},
+            {"Options": {"type": "unknown"}},
+            {"Mountpoint": "/"},
+            {"Labels": {}},
+        ):
+            self.answer(VOLUME_PATH, {**self.volume, **change})
+            self.invoke("stack-start", "4", code=4)
+            self.assertTrue(all(call[0] == "GET" for call in self.calls))
+        del self.volume["Options"]
+        self.answer(VOLUME_PATH, self.volume)
+        for config in (
+            {"Binds": [VOLUME_NAME + ":/data"]},
+            {"Mounts": [{"Type": "volume", "Source": VOLUME_NAME}]},
+        ):
+            self.container["HostConfig"] = {"Privileged": False, **config}
+            self.invoke("container-start", "demo", code=4)
+            self.assertEqual(self.paths(), [("GET", API), ("GET", APP + "/json"), ("GET", VOLUME_PATH)])
+        self.answer(VOLUME_PATH, {"error": self.hidden}, 403)
+        self.invoke("container-restart", "demo", code=3)
+        self.assertEqual(self.paths(), [("GET", API), ("GET", APP + "/json"), ("GET", VOLUME_PATH)])
+        self.container["HostConfig"] = {"Privileged": False}
+        self.container["Mounts"] = [{"Type": "volume", "Name": "../other"}]
+        self.invoke("container-start", "demo", code=4)
+        self.assertEqual(self.paths(), [("GET", API), ("GET", APP + "/json")])
 
     def test_volumes_and_dangling_only(self):
         volume = "state"
@@ -381,12 +499,13 @@ class PortainerTest(unittest.TestCase):
             self.answer(STACK_PATH + "/" + action, self.stack, method="POST")
             self.invoke("stack-" + action, "4")
             self.assertEqual(self.calls[-1][:3], ("POST", STACK_PATH + "/" + action, {"endpointId": ["7"]}))
-            self.assertEqual(len(self.calls), 4 if action == "start" else 3)
+            self.assertEqual(len(self.calls), 5 if action == "start" else 3)
 
     def test_stack_preview_and_apply(self):
         args = ("stack-redeploy", "4", "--image", "demo=sample:v2", "--restart-policy", "demo=no")
         preview = self.invoke(*args, "--dry-run")
-        self.assertEqual(self.paths(), [("GET", API), ("GET", STACK_PATH), ("GET", STACK_PATH + "/file")])
+        reads = [("GET", API), ("GET", STACK_PATH), ("GET", STACK_PATH + "/file"), ("GET", VOLUME_PATH)]
+        self.assertEqual(self.paths(), reads)
         self.assertEqual(preview["images"], {"demo": "sample:v2"})
         self.assertEqual(
             [(c["before"], c["after"]) for c in preview["changes"]],
@@ -396,7 +515,7 @@ class PortainerTest(unittest.TestCase):
         self.answer(STACK_PATH, self.stack, method="PUT")
         revision = preview["revision"]
         self.invoke(*args, "--revision", revision)
-        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.paths(), reads + [("PUT", STACK_PATH)])
         method, path, query, body, headers = self.calls[-1]
         self.assertEqual((method, path, query), ("PUT", STACK_PATH, {"endpointId": ["7"]}))
         self.assertEqual(headers["Content-Type"], "application/json")
@@ -412,12 +531,12 @@ class PortainerTest(unittest.TestCase):
             },
         )
         self.invoke(*args, code=6)
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.paths(), reads)
         self.invoke(*args[:2], "--revision", revision, code=6)
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.paths(), reads)
         self.file(self.content + "# changed\n")
         self.invoke(*args, "--revision", revision, code=6)
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.paths(), reads)
 
     def test_fail_closed_on_unsafe_compose(self):
         for field in (
@@ -477,7 +596,7 @@ class PortainerTest(unittest.TestCase):
             (("version",), {"contract": "nasvis-cli/v1"}, 0),
             (("doctor",), {"remediation": []}, 3),
             (("container-stop", "demo", "--dry-run"), {"target": "7/demo", "dry_run": True}, 0),
-            (("stack-redeploy", "4", "--dry-run"), {"target": "7/4", "changes": [], "dry_run": True}, 3),
+            (("stack-redeploy", "4", "--dry-run"), {"target": "7/4", "changes": [], "dry_run": True}, 4),
         ):
             self.calls.clear()
             result = subprocess.run(

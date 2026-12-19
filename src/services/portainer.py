@@ -109,7 +109,7 @@ def resource_id(value):
     return int(value)
 
 
-def read_logs(response):
+def read_logs(response, redactor):
     """限制总量，跨网络分段和帧拼接后才解码、脱敏，截断时不输出残片。"""
     limit = 2 * 1024 * 1024
     raw = bytearray()
@@ -125,6 +125,9 @@ def read_logs(response):
         or response.headers.get_content_type() == "application/vnd.docker.multiplexed-stream"
     ):
         data = bytearray()
+        streams = (bytearray(), bytearray())
+        last = None
+        interleaved = False
         pos = 0
         while pos < len(raw):
             header = raw[pos : pos + 8]
@@ -134,10 +137,32 @@ def read_logs(response):
             end = pos + int.from_bytes(header[4:], "big")
             if end > len(raw):
                 raise Failure(Exit.SERVICE, "Docker 日志帧不完整")
-            data.extend(raw[pos:end])
+            # Docker 将 0 也写入 stdout。另一条流的换行不能结束当前流的敏感字段。
+            channel = int(header[0] == 2)
+            if end > pos:
+                if last != channel and data and not data.endswith(b"\n"):
+                    interleaved = True
+                chunk = raw[pos:end]
+                streams[channel].extend(chunk)
+                data.extend(chunk)
+                last = channel
             pos = end
+        # 逐流检查交错片段，同时保留按到达顺序跨帧、跨流分割的凭据检查。
+        # 中途切流时无法将脱敏后的字符安全映射回原字节范围，遇敏感内容整段隐藏。
+        if all(streams):
+            for stream in streams:
+                text = clean_log_text(stream)
+                if log_summary(text, interleaved=interleaved) is None:
+                    return MASK
+                if interleaved and redactor.text(text) != text:
+                    return MASK
         raw = data
-    return raw.decode("utf-8", errors="replace")
+    result = log_summary(clean_log_text(raw))
+    return MASK if result is None else result
+
+
+def clean_log_text(data):
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", data.decode("utf-8", errors="replace"))
 
 
 LOG_SENSITIVE = re.compile(
@@ -147,20 +172,23 @@ LOG_SENSITIVE = re.compile(
 )
 
 
-def log_summary(text):
+def log_summary(text, *, interleaved=False):
+    """不能确认敏感值的结束位置时返回 None，调用方须隐藏整段。"""
     # 凭据可能包含空格、引号、换行，宁可隐藏整行。PEM 及多行敏感值不返回片段。
-    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
     if "-----BEGIN " in text:
-        return MASK
+        return None
     lines = text.splitlines()
     for index, line in enumerate(lines):
         if LOG_SENSITIVE.search(line):
             if (
-                re.search(r"""[:=]\s*[|>{\[]?$""", line.rstrip())
+                interleaved
+                or re.search(r"[:=]\s*(?:[|>{\[#]|$)", line)
+                or line.rstrip().endswith("\\")
+                or (index + 1 < len(lines) and lines[index + 1].startswith((" ", "\t")))
                 or line.count('"') % 2
                 or line.count("'") % 2
             ):
-                return MASK
+                return None
             lines[index] = MASK
     return "\n".join(lines)
 
@@ -270,14 +298,14 @@ def compose_fields(content):
             unsafe_compose()
     if not services or not used <= volumes or any("image" not in spec for spec in services.values()):
         unsafe_compose()
-    return services
+    return services, used
 
 
 def stack_summary(content):
     # 不回显源文件，未知 YAML 中的嵌套、行内凭据和命令行无法可靠脱敏。
     summary = {"content": MASK, "lines": len(content.splitlines())}
     try:
-        services = compose_fields(content)
+        services, _ = compose_fields(content)
     except Failure:
         return {**summary, "supported": False}
     return {
@@ -297,7 +325,7 @@ def stack_summary(content):
 
 
 def deployment(content, args):
-    services = compose_fields(content)
+    services, _ = compose_fields(content)
     lines = content.split("\n")
     changes = []
     for option, field in (("image", "image"), ("restart_policy", "restart")):
@@ -311,14 +339,65 @@ def deployment(content, args):
             changes.append({"service": service, "field": field, "before": original, "after": value})
             lines[index] = f'    {field}: "{value}"' + ("\r" if lines[index].endswith("\r") else "")
     result = "\n".join(lines)
-    updated = compose_fields(result)
-    return result, {
-        "changes": changes,
-        "images": {name: spec["image"][1] for name, spec in updated.items()},
-        "pull_image": False,
-        "prune": False,
-        "preserve_environment": True,
-    }
+    updated, volumes = compose_fields(result)
+    return (
+        result,
+        volumes,
+        {
+            "changes": changes,
+            "images": {name: spec["image"][1] for name, spec in updated.items()},
+            "pull_image": False,
+            "prune": False,
+            "preserve_environment": True,
+        },
+    )
+
+
+def unsafe_volume():
+    raise Failure(Exit.SAFETY, "无法确认卷为无额外挂载选项的本地卷，已停止操作，请人工核验来源")
+
+
+def check_host_path(source):
+    if not isinstance(source, str):
+        unsafe_volume()
+    path = re.sub(r"^[a-zA-Z]:", "", source.replace("\\", "/"))
+    if not path.startswith("/") or not normpath(path).strip("/"):
+        raise Failure(Exit.SAFETY, "禁止挂载宿主机根目录或无法识别的挂载")
+
+
+def container_volumes(record):
+    """分别核对 Docker 的运行时挂载、结构化配置和短语法。按实际卷名去重。"""
+    host = record["HostConfig"]
+    names = set()
+    for spec in host.get("Binds") or []:
+        if re.match(r"^[A-Za-z]:[\\/]", spec):
+            check_host_path(spec[2:].partition(":")[0])
+            if spec[2] == "\\":
+                continue
+        source = spec.partition(":")[0]
+        if re.fullmatch(OBJECT_NAME, source):
+            names.add(source)
+        else:
+            check_host_path(source)
+    for runtime, mounts in ((True, record.get("Mounts")), (False, host.get("Mounts"))):
+        for mount in mounts or []:
+            if (mount.get("VolumeOptions") or {}).get("DriverConfig"):
+                unsafe_volume()
+            kind = mount.get("Type")
+            if kind == "volume":
+                if mount.get("Driver", "local") != "local":
+                    unsafe_volume()
+                name = mount.get("Name" if runtime else "Source")
+                if not isinstance(name, str) or not re.fullmatch(OBJECT_NAME, name):
+                    unsafe_volume()
+                names.add(name)
+                if runtime and mount.get("Source"):
+                    check_host_path(mount["Source"])
+            elif kind == "bind":
+                check_host_path(mount.get("Source"))
+            elif kind != "tmpfs" or mount.get("Source"):
+                unsafe_volume()
+    return names
 
 
 class Portainer(Service):
@@ -470,6 +549,32 @@ class Portainer(Service):
             raise Failure(Exit.SERVICE, "未收到 Stack 配置")
         return content
 
+    def verify_volume(self, endpoint, name, project=None, key=None):
+        # Docker 的 local 驱动也能通过 Options 绑定宿主目录。仅凭挂载点无法判断来源。
+        if not re.fullmatch(OBJECT_NAME, name):
+            unsafe_volume()
+        path = DOCKER.format(endpoint=endpoint) + "/volumes/" + name
+        volume = self.http.request("GET", path, readonly=True)
+        if (
+            not isinstance(volume, dict)
+            or volume.get("Name") != name
+            or volume.get("Driver") != "local"
+            or volume.get("Scope", "local") != "local"
+            or "Options" not in volume
+            or volume["Options"] not in (None, {})
+        ):
+            unsafe_volume()
+        if "Mountpoint" in volume:
+            check_host_path(volume["Mountpoint"])
+        if project is not None:
+            labels = volume.get("Labels") or {}
+            if (
+                labels.get("com.docker.compose.project") != project
+                or labels.get("com.docker.compose.volume") != key
+            ):
+                unsafe_volume()
+        return name, volume.get("CreatedAt")
+
     def prepare_stack(self, name, args):
         stack = self.stack(args)
         if stack.get("Type") not in (1, 2):
@@ -498,7 +603,15 @@ class Portainer(Service):
             ):
                 unsafe_compose()
         content = self.stack_file(args)
-        result, plan = deployment(content, args)
+        result, keys, plan = deployment(content, args)
+        # 仅支持默认项目名和卷名，拒绝依赖名称归一化的猜测。预览和执行都重新查询。
+        volumes = []
+        if keys:
+            project = stack.get("Name")
+            if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
+                unsafe_volume()
+            for key in sorted(keys):
+                volumes.append(self.verify_volume(args["endpoint"], f"{project}_{key}", project, key))
         if name == "stack-start":
             return None, {"images": plan["images"]}
         # 绑定站点、对象、上游配置和拟提交内容。确认后任一项变化都要重新预览。
@@ -514,6 +627,7 @@ class Portainer(Service):
             args["endpoint"],
             args["stack_id"],
             stack.get("UpdateDate"),
+            volumes,
             content,
             payload,
         ]
@@ -534,16 +648,8 @@ class Portainer(Service):
         if name in ("container-start", "container-restart"):
             if host.get("Privileged") is not False or host.get("VolumesFrom"):
                 raise Failure(Exit.SAFETY, "禁止特权容器或无法核实的继承挂载")
-            sources = [re.split(r"(?<!^[a-zA-Z]):", v, maxsplit=1)[0] for v in host.get("Binds") or []]
-            for mount in (record.get("Mounts") or []) + (host.get("Mounts") or []):
-                if (mount.get("VolumeOptions") or {}).get("DriverConfig"):
-                    raise Failure(Exit.SAFETY, "无法核实自定义卷驱动的挂载来源")
-                if mount.get("Type") == "bind" or mount.get("Source"):
-                    sources.append(mount.get("Source", ""))
-            for source in sources:
-                path = re.sub(r"^[a-zA-Z]:", "", source.replace("\\", "/"))
-                if not path or not normpath(path).strip("/"):
-                    raise Failure(Exit.SAFETY, "禁止挂载宿主机根目录或无法识别的挂载")
+            for volume in sorted(container_volumes(record)):
+                self.verify_volume(args["endpoint"], volume)
         if name in ("container-stop", "container-restart") and host.get("AutoRemove"):
             raise Failure(Exit.SAFETY, "自动删除容器可能丢失数据，请人工处理")
         return {**args, "cid": cid}
@@ -597,8 +703,13 @@ class Portainer(Service):
             return stack_summary(self.stack_file(args))
         if name == "container-logs":
             query.update(stdout=1, stderr=1, follow=0, tail=args.get("tail", 100), since=args.get("since", 0))
-            text = self.http.request("GET", path + "?" + urlencode(query), decode=read_logs, readonly=True)
-            return {"logs": log_summary(text)}
+            text = self.http.request(
+                "GET",
+                path + "?" + urlencode(query),
+                decode=lambda response: read_logs(response, self.redactor),
+                readonly=True,
+            )
+            return {"logs": text}
         if name == "container-stats":
             query["stream"] = "false"
         elif name == "containers":
@@ -606,7 +717,16 @@ class Portainer(Service):
             if "filter" in args:
                 query["filters"] = json.dumps({"name": [re.escape(args["filter"])]})
         elif name == "stacks":
-            query["filters"] = json.dumps({"EndpointID": args["endpoint"]})
+            # Portainer 按 EndpointID 筛 Compose，按 SwarmID 筛 Swarm。
+            info = self.http.request("GET", DOCKER.format(**args) + "/info", readonly=True)
+            swarm = info.get("Swarm") or {}
+            cluster = (swarm.get("Cluster") or {}).get("ID")
+            filters = {"EndpointID": args["endpoint"]}
+            if cluster:
+                filters["SwarmID"] = cluster
+            # 工作节点可能没有集群 ID。此时从当前 Key 可见的集合中本地筛选，避免静默漏列。
+            if cluster or swarm.get("LocalNodeState") == "inactive":
+                query["filters"] = json.dumps(filters)
         if query:
             path += "?" + urlencode(query)
         data = self.http.request("GET", path, readonly=True)
@@ -657,7 +777,9 @@ class Portainer(Service):
             return [
                 public_fields(item, "Id", "Name", "Type", "EndpointId", "Status", "UpdateDate")
                 for item in data
-                if item.get("EndpointId") == args["endpoint"]
+                if type(item.get("EndpointId")) is int
+                and item["EndpointId"] == args["endpoint"]
+                and item.get("Type") in (1, 2)
             ]
         raise Failure(Exit.SAFETY, "未开放该操作")
 
