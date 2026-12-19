@@ -1,0 +1,41 @@
+# 本地配置、服务凭据及其备份
+.nasvis/
+.config/nasvis/
+env
+env.local
+env.bak
+*.env
+*.env.*
+.envrc
+secrets/
+secrets.json
+secrets.yml
+secrets.yaml
+credentials.json
+credentials.yml
+credentials.yaml
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+
+# 允许提交脱敏配置模板
+!*.env.example
+
+# Python 虚拟环境、缓存和构建产物
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+
+# 分发包及校验清单
+dist/
+*.zip
+*.skill
+SHA256SUMS
