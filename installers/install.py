@@ -84,8 +84,12 @@ def contents(directory):
                 raise ValueError("目录含非分发文件，请检查源目录或保留已有安装")
 
     visit(directory)
-    if not files.get(Path("SKILL.md")):
-        raise ValueError("缺少有效的 SKILL.md")
+    required = ["SKILL.md"]
+    if directory.name == "nasvis-ops":
+        required.extend(("references/safety-gates.md", "references/workflow-playbooks.md"))
+    for relative in required:
+        if not files.get(Path(relative), b"").strip():
+            raise ValueError(f"{directory.name} 的必需文件 {relative} 缺失或为空")
     return files
 
 

@@ -100,7 +100,8 @@ class InstallTest(unittest.TestCase):
 
         agent, dest, skill, all_skills = (prefix + arg for arg in ("agent", "dest", "skill", "all"))
         source = self.suite / "skills"
-        sample = source / "sample"
+        # 排在治理包之前，验证后续检查失败时不会写入已排队的 Skill。
+        sample = source / "example"
         sample.mkdir()
         (sample / "SKILL.md").write_text("sample", encoding="utf-8")
         scripts = sample / "scripts"
@@ -122,20 +123,35 @@ class InstallTest(unittest.TestCase):
         entry.write_bytes(b"local edit")
         run(agent, "codex", all_skills, ok=False)
         self.assertEqual(entry.read_bytes(), b"local edit")
-        self.assertFalse((target / "sample").exists())
+        self.assertFalse((target / sample.name).exists())
         self.assertEqual(profile.read_bytes(), b"untouched")
         self.assertFalse((self.home / ".config/nasvis").exists())
+
+        unused = self.root / "unused"
+        existing = self.root / "existing"
+        existing.mkdir()
+        (existing / "keep").write_bytes(b"untouched")
+        refs = source / "nasvis-ops/references"
+        for missing in (refs, refs / "safety-gates.md", refs / "workflow-playbooks.md"):
+            saved = missing.rename(self.root / missing.name)
+            for selection in ((skill, "nasvis-ops"), (all_skills,)):
+                for directory in (unused, existing):
+                    with self.subTest(missing=missing.name, selection=selection, dest=directory.name):
+                        run(dest, str(directory), *selection, ok=False)
+                        self.assertFalse(unused.exists())
+                        self.assertEqual(list(existing.iterdir()), [existing / "keep"])
+                        self.assertEqual((existing / "keep").read_bytes(), b"untouched")
+            saved.rename(missing)
 
         custom = self.root / "alternate path" / "skills"
         run(dest, str(custom), all_skills)
         self.assertEqual(snapshot(custom), snapshot(source))
         conflict = self.root / "conflict"
         conflict.mkdir()
-        (conflict / "sample").write_bytes(b"keep")
+        (conflict / sample.name).write_bytes(b"keep")
         run(dest, str(conflict), all_skills, ok=False)
-        self.assertEqual(snapshot(conflict), {Path("sample"): b"keep"})
+        self.assertEqual(snapshot(conflict), {Path(sample.name): b"keep"})
 
-        unused = self.root / "unused"
         run(dest, str(unused), skill, "../installers", ok=False)
         run(dest, str(unused), skill, "missing", ok=False)
         (sample / ".env").write_bytes(b"")
