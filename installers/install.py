@@ -69,17 +69,19 @@ def contents(directory):
         raise ValueError(f"{directory.name} 目录不存在或被文件占用")
     files = {}
     size = 0
+    layout_error = None
 
     def visit(folder):
-        nonlocal size
+        nonlocal size, layout_error
         for path in folder.iterdir():
             rel = path.relative_to(directory)
             item = checked_stat(path)
             if not item:
                 raise ValueError("安装期间目录已变化")
+            # 不读取或进入违规条目。先核齐必需文件，避免改名后的条目掩盖缺件。
             if path.name.startswith(".") or ".env." in path.name or path.name in ("__pycache__", "__MACOSX"):
-                raise ValueError("目录含隐藏文件、本地配置或缓存")
-            if stat.S_ISDIR(item.st_mode) and rel.parts[0] in ("references", "scripts"):
+                layout_error = "目录含隐藏文件、本地配置或缓存"
+            elif stat.S_ISDIR(item.st_mode) and rel.parts[0] in ("references", "scripts"):
                 visit(path)
             elif stat.S_ISREG(item.st_mode) and (
                 rel == Path("SKILL.md")
@@ -91,13 +93,15 @@ def contents(directory):
                     raise ValueError("文件或目录超出 Skill 分发大小限制")
                 files[rel.as_posix()] = path.read_bytes()
             else:
-                raise ValueError("目录含非分发文件，请检查源目录或保留已有安装")
+                layout_error = "目录含非分发文件，请检查源目录或保留已有安装"
 
     visit(directory)
     for relative in ("SKILL.md", *REQUIRED_FILES.get(directory.name, ())):
         data = files.get(relative, b"")
         if not data.decode("utf-8-sig").strip():
             raise ValueError(f"{directory.name} 的必需文件 {relative} 缺失或为空")
+    if layout_error:
+        raise ValueError(layout_error)
     return files
 
 

@@ -114,7 +114,7 @@ class InstallTest(unittest.TestCase):
             for dest in (unused, existing):
                 with self.subTest(skill=name, file=relative, selection=selection, dest=dest.name):
                     result = run("--dest", dest, *selection, ok=False)
-                    self.assertIn(name.encode(), result.stderr)
+                    self.assertIn(name.encode(), result.stderr.split())
                     if relative:
                         self.assertIn(relative.encode(), result.stderr)
                     self.assertFalse(unused.exists())
@@ -146,18 +146,33 @@ class InstallTest(unittest.TestCase):
             saved.rename(directory)
 
     def test_wrong_service_filenames(self):
-        # 保留非空内容和允许的后缀，只有约定的路径能满足预检。
+        # 改名后的文件即使不允许分发，也要指出原本缺少的必需路径。
         source = self.suite / "skills"
         for name, relative, other in (
             ("115deck", "scripts/deck115_cli.py", "115deck_cli.py"),
             ("moviepilot-mcp", "scripts/moviepilot_mcp.py", "moviepilot_cli.py"),
             ("qnap-mcp", "scripts/qnap_mcp.py", "qnap_cli.py"),
             ("pve", "references/minimal-role.md", "operations.md"),
+            ("pve", "scripts/pve_cli.py", "pve.py"),
+            ("pve", "scripts/pve_cli.py", "pve_cli.py.bak"),
+            ("pve", "references/minimal-role.md", "minimal-role.md.bak"),
+            ("nasvis-ops", "SKILL.md", ".SKILL.md"),
         ):
-            path = source / name / relative
-            saved = path.rename(path.with_name(other))
-            self.check_incomplete(name, relative)
-            saved.rename(path)
+            with self.subTest(renamed=other):
+                path = source / name / relative
+                saved = path.rename(path.with_name(other))
+                self.check_incomplete(name, relative)
+                saved.rename(path)
+
+    def test_reject_extra_file_with_complete_skill(self):
+        run = self.installer([PYTHON, "-I", "-S", "-B", "-X", "utf8", "installers/install.py"])
+        dest = self.root / "empty dir"
+        extra = self.suite / "skills/pve/scripts/pve_cli.py.bak"
+        extra.write_bytes(b"backup")
+        for selection in (("--skill", "pve"), ("--all",)):
+            result = run("--dest", dest, *selection, ok=False)
+            self.assertIn("非分发文件".encode(), result.stderr)
+            self.assertFalse(dest.exists())
 
     def check_installer(self, command, prefix):
         run = self.installer(command)
