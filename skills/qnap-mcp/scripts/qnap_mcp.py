@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AUTO-GENERATED — DO NOT EDIT DIRECTLY
-# Source SHA-256: ca0e48ddcecc1eb72622fecbe2b36a504c79d012bc8f5e04aca9099e99d8373a
+# Source SHA-256: 5da321e7c6aebb50f5ded0db4367879d9c2927c72480c425ce9c9d7536deb968
 from __future__ import annotations
 
 # ---- errors.py ----
@@ -923,6 +923,7 @@ class Service:
 import json
 import re
 from dataclasses import replace
+from itertools import chain
 from urllib.parse import quote, urlsplit
 
 
@@ -1063,12 +1064,48 @@ def unsafe_job():
     return Failure(Exit.SAFETY, "无法核实 HBS 任务目标或删改配置，已停止。请只读检查 hbs_get_job")
 
 
-def job_object(pairs):
-    # 重复字段会导致不同解析器得出不同的删改策略。
+def qnap_object(pairs):
+    # 先检查原始键值对，避免同名字段覆盖前面的删改策略。
     record = dict(pairs)
     if len(record) != len(pairs):
-        raise unsafe_job()
+        raise Failure(Exit.SAFETY, "MCP 工具响应含重复字段，已停止，请核实上游结果")
     return record
+
+
+def decode_qnap_call(response, request_id):
+    """工具响应在首次解码时检查每层对象，包括 SSE 事件内的 structuredContent。"""
+    if response.headers.get_content_type() != "text/event-stream":
+        return json.loads(response.read(), object_pairs_hook=qnap_object)
+
+    # 拼接同一事件的多行 data，流结束时也检查最后一个未带空行的事件。
+    data = []
+    for raw in chain(response, (b"\n",)):
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if line.startswith("data:") and line[5:].strip():
+            data.append(line[5:].lstrip(" "))
+        elif not line and data:
+            message = json.loads("\n".join(data), object_pairs_hook=qnap_object)
+            if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
+                return message
+            data.clear()
+    raise Failure(Exit.SERVICE, "未收到对应的 SSE 工具响应")
+
+
+class QnapHttpClient(HttpClient):
+    def request(self, method, path, data=None, *, rpc=None, **options):
+        # 只替换 tools/call 解码，握手、会话、错误处理和重试规则仍由公共客户端负责。
+        if rpc == "tools/call":
+            request_id = json.loads(data)["id"]
+            options["decode"] = lambda response: decode_qnap_call(response, request_id)
+        return super().request(method, path, data, rpc=rpc, **options)
+
+
+class QnapRedactor(Redactor):
+    # Cookie 可包含多对分号分隔的值。保留日志前缀和后续行，遮蔽本行剩余内容。
+    private_field = re.compile(r"""(?i)(?<![\w-])[\w-]*(?:cookie|credentials?)["']?[ \t]*[:=][^\r\n]*""")
+
+    def text(self, value):
+        return super().text(self.private_field.sub(MASK, value))
 
 
 def deletion_flags(record, job_id):
@@ -1119,7 +1156,7 @@ def job_risk(result, job_id):
         if not isinstance(item, dict) or item.get("type") != "text":
             raise unsafe_job()
         try:
-            records.append(json.loads(item.get("text"), object_pairs_hook=job_object))
+            records.append(json.loads(item.get("text"), object_pairs_hook=qnap_object))
         except (ValueError, TypeError):
             raise unsafe_job() from None
 
@@ -1140,6 +1177,10 @@ class QnapService(Service):
     )
     mcp_path = "/mcp"
     operations = QNAP_OPERATIONS
+
+    def _reset_invocation(self):
+        super()._reset_invocation()
+        self.redactor = QnapRedactor()
 
     def add_commands(self, commands):
         for name in SHORTCUTS:
@@ -1171,7 +1212,10 @@ class QnapService(Service):
 
     def connect(self):
         if self.mcp is None:
-            super().connect()
+            if self.config is None:
+                self.config = load_config(self.spec, self.args, self.redactor, self.warn)
+            self.http = QnapHttpClient(self.config, self.headers(), self.warn)
+            self.mcp = McpClient(self.http, self.mcp_path, self.redactor)
             self._tools = None
             # 同时接收服务根地址与已经带 /mcp 的端点，保留反向代理前缀。
             if urlsplit(self.config.url).path.endswith(self.mcp_path):

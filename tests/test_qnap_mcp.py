@@ -62,6 +62,19 @@ def as_text(record):
 
 
 class QnapHandler(Handler):
+    def reply_raw_result(self, request_id, raw_result):
+        # 直接拼接原始 JSON，不能先用字典构造带重复键的测试数据。
+        body = f'{{"jsonrpc":"2.0","id":{request_id},"result":{raw_result}}}'
+        self.send_response(200)
+        if self.server.sse:
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            body = 'data: {"method":"notice"}\n\ndata: ' + body.replace(',"result"', ',\ndata: "result"')
+            body += "\n\n"
+        else:
+            self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body.encode("utf-8"))
+
     def serve_rpc(self):
         server = self.server
         request = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -83,6 +96,9 @@ class QnapHandler(Handler):
             }
         elif method == "tools/list":
             result = {"tools": server.tools}
+        elif params["name"] in server.raw_results:
+            self.reply_raw_result(request["id"], server.raw_results[params["name"]])
+            return
         else:
             result = server.results.get(params["name"], as_text({"ok": True}))
 
@@ -117,7 +133,7 @@ class QnapTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.directory = Path(tmp.name)
         s = self.server
-        s.frames, s.results, s.errors = [], {}, {}
+        s.frames, s.results, s.errors, s.raw_results = [], {}, {}, {}
         s.tools = [
             {
                 "name": name,
@@ -145,16 +161,16 @@ class QnapTest(unittest.TestCase):
             patch("sys.stdin", io.StringIO(stdin)),
         ):
             actual = self.cli.main(list(argv))
-        stdout, self.stderr = out.getvalue(), err.getvalue()
+        self.stdout, self.stderr = out.getvalue(), err.getvalue()
         for secret in (self.server.secret, self.server.session):
             if secret:
-                self.assertNotIn(secret, stdout + self.stderr)
+                self.assertNotIn(secret, self.stdout + self.stderr)
         self.assertEqual(code, actual, self.stderr)
         if "--compact" in argv:
-            self.assertLessEqual(len(stdout.splitlines()), 1)
+            self.assertLessEqual(len(self.stdout.splitlines()), 1)
         if "stdio" in argv:
-            return [json.loads(line) for line in stdout.splitlines()]
-        return json.loads(stdout) if stdout else None
+            return [json.loads(line) for line in self.stdout.splitlines()]
+        return json.loads(self.stdout) if self.stdout else None
 
     def call(self, name, arguments, *flags, code=0):
         return self.invoke("call", name, json.dumps(arguments), *flags, code=code)
@@ -356,6 +372,23 @@ class QnapTest(unittest.TestCase):
         self.call("hbs_start_job", JOB_ID, "--dry-run", code=3)
         self.assertEqual(self.calls(), [("hbs_get_job", JOB_ID)])
 
+    def test_duplicate_fields_in_wire_response_block_start(self):
+        self.server.raw_results["hbs_get_job"] = (
+            '{"structuredContent":{"job_id":"task-7","delete_extra_files":true,"delete_extra_files":false}}'
+        )
+        start = ("tools/call", {"name": "hbs_start_job", "arguments": JOB_ID})
+        for sse in (False, True):
+            self.server.sse = sse
+            for flags in ((), ("--dry-run",), ("--confirm", "task-7")):
+                for raw in ((), ("--raw",)):
+                    with self.subTest(sse=sse, flags=flags, raw=raw):
+                        self.call("hbs_start_job", JOB_ID, *flags, *raw, code=4)
+                        self.assertEqual(self.calls(), [("hbs_get_job", JOB_ID)])
+                with self.subTest(sse=sse, flags=flags, bridge=True):
+                    reply = self.bridge([start], *flags)[0]
+                    self.assertEqual(self.calls(), [("hbs_get_job", JOB_ID)])
+                    self.assertEqual(reply["error"]["code"], -32004)
+
     def test_l1_previews_and_no_write_retries(self):
         for name, args in (("hbs_stop_job", JOB_ID), ("malware_scan", {}), ("securitycheckup_scan", {})):
             preview = self.call(name, args, "--dry-run")
@@ -457,6 +490,32 @@ class QnapTest(unittest.TestCase):
         self.assertFalse(self.server.frames)
         self.call("hbs_modify_job", args, "--dry-run")
         self.assertFalse(self.server.frames)
+
+    def test_log_text_masks_all_cookie_pairs_and_credentials(self):
+        markers = [uuid.uuid4().hex for _ in range(3)]
+        self.server.results["list_event_logs"] = {
+            "content": [
+                {"type": "text", "text": "Cookie: locale=zh; sid=" + markers[0]},
+                {"type": "text", "text": "credential=" + markers[1]},
+                {"type": "text", "text": "event: Set-Cookie: a=b; c=" + markers[2] + "\nnext event"},
+            ]
+        }
+        for sse in (False, True):
+            self.server.sse = sse
+            for entry in ("logs", "raw", "stdio"):
+                with self.subTest(sse=sse, entry=entry):
+                    if entry == "stdio":
+                        self.bridge([("tools/call", {"name": "list_event_logs"})])
+                    elif entry == "raw":
+                        self.invoke("logs", "--raw")
+                    else:
+                        self.invoke("logs")
+                    self.assertEqual(len(self.calls()), 1)
+                    for stream in (self.stdout, self.stderr):
+                        self.assertFalse(any(marker in stream for marker in markers))
+                    self.assertNotIn("locale=zh", self.stdout)
+                    self.assertIn("next event", self.stdout)
+                    self.assertGreaterEqual(self.stdout.count("[REDACTED]"), 3)
 
     def test_generated_script_isolated_runtime(self):
         script = self.directory / "qnap_mcp.py"
