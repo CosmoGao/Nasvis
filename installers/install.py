@@ -17,6 +17,16 @@ AGENTS = {
     "workbuddy": ".workbuddy",
 }
 NAME = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+# 解压套件不含构建工具。除共同入口 SKILL.md 外，各项还必须带齐以下文件。
+REQUIRED_FILES = {
+    "115deck": ("scripts/deck115_cli.py", "references/tasks.md"),
+    "moviepilot-mcp": ("scripts/moviepilot_mcp.py", "references/operations.md"),
+    "nasvis-ops": ("references/safety-gates.md", "references/workflow-playbooks.md"),
+    "portainer": ("scripts/portainer_cli.py", "references/stack.md"),
+    "pve": ("scripts/pve_cli.py", "references/minimal-role.md"),
+    "qnap-mcp": ("scripts/qnap_mcp.py", "references/operations.md"),
+    "rollbook": ("scripts/rollbook_cli.py", "references/operations.md"),
+}
 
 
 def checked_stat(path):
@@ -56,7 +66,7 @@ def contents(directory):
     """只接收分发结构中的普通文件，逐层检查后再进入子目录。"""
     info = checked_stat(directory)
     if not info or not stat.S_ISDIR(info.st_mode):
-        raise ValueError("Skill 目录不存在或被文件占用")
+        raise ValueError(f"{directory.name} 目录不存在或被文件占用")
     files = {}
     size = 0
 
@@ -79,16 +89,14 @@ def contents(directory):
                 size += item.st_size
                 if item.st_size >= 1024 * 1024 or size >= 8 * 1024 * 1024:
                     raise ValueError("文件或目录超出 Skill 分发大小限制")
-                files[rel] = path.read_bytes()
+                files[rel.as_posix()] = path.read_bytes()
             else:
                 raise ValueError("目录含非分发文件，请检查源目录或保留已有安装")
 
     visit(directory)
-    required = ["SKILL.md"]
-    if directory.name == "nasvis-ops":
-        required.extend(("references/safety-gates.md", "references/workflow-playbooks.md"))
-    for relative in required:
-        if not files.get(Path(relative), b"").strip():
+    for relative in ("SKILL.md", *REQUIRED_FILES.get(directory.name, ())):
+        data = files.get(relative, b"")
+        if not data.decode("utf-8-sig").strip():
             raise ValueError(f"{directory.name} 的必需文件 {relative} 缺失或为空")
     return files
 
@@ -98,8 +106,14 @@ def install(args):
     source = checked_stat(SOURCE)
     if not source or not stat.S_ISDIR(source.st_mode):
         raise ValueError("找不到 skills 目录，请使用仓库或完整解压的套件")
-    names = [args.skill] if args.skill is not None else sorted(p.name for p in SOURCE.iterdir())
-    if not names or not all(NAME.fullmatch(name) for name in names):
+    if args.skill is not None:
+        names = [args.skill]
+    else:
+        names = sorted(p.name for p in SOURCE.iterdir())
+        missing = REQUIRED_FILES.keys() - set(names)
+        if missing:
+            raise ValueError("套件缺少 Skill 目录 " + "、".join(sorted(missing)))
+    if not all(NAME.fullmatch(name) for name in names):
         raise ValueError("未找到 Skill 或名称无效")
 
     # 批量安装前先检查所有源和目标，避免已知冲突导致部分安装。
@@ -138,7 +152,7 @@ def main():
     location.add_argument("--dest", help="自定义 skills 父目录")
     selection = parser.add_mutually_exclusive_group(required=True)
     selection.add_argument("--skill", help="单个 Skill 名称")
-    selection.add_argument("--all", action="store_true", help="全部现有 Skill")
+    selection.add_argument("--all", action="store_true", help="安装全部 Skill，须包含治理和六项服务")
     try:
         install(parser.parse_args())
     except ValueError as exc:
