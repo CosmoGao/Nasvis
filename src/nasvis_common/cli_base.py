@@ -41,6 +41,10 @@ class Service:
     operations: ClassVar[dict] = {}
 
     def __init__(self):
+        self._reset_invocation()
+
+    def _reset_invocation(self):
+        self.args = None
         self.redactor = Redactor()
         self.config = self.http = self.mcp = None
 
@@ -244,6 +248,8 @@ class Service:
         return self.dispatch(*self.resolve(args))
 
     def main(self, argv=None):
+        # 同一进程可多次调用 main；每轮只在本轮内复用连接和会话。
+        self._reset_invocation()
         try:
             if argv is None:
                 for stream in (sys.stdin, sys.stdout, sys.stderr):

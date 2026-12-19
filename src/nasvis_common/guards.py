@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 
 from nasvis_common.errors import Exit, Failure
-from nasvis_common.redact import SENSITIVE
+from nasvis_common.redact import AUTH_VALUE, SENSITIVE
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,8 @@ def reject_secrets(value):
     elif isinstance(value, list):
         for item in value:
             reject_secrets(item)
+    elif isinstance(value, str) and AUTH_VALUE.search(value):
+        raise Failure(Exit.SAFETY, "禁止通过操作参数传入凭据")
 
 
 def authorize(name, operation, arguments, options, bridge=False):

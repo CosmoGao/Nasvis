@@ -243,6 +243,54 @@ class ContractTest(unittest.TestCase):
         self.invoke("call", "start", json.dumps({"note": self.secret}), "--dry-run", "--env-file", str(path))
         self.assertIn(MASK, self.out)
 
+    def test_unbound_credentials_cannot_follow_explicit_file(self):
+        del os.environ["SAMPLE_URL"]
+        other = self.configure(f"SAMPLE_URL={self.url}\nSAMPLE_API_KEY={uuid.uuid4().hex}", "other")
+        for default in ("", "https://a.example.invalid"):
+            if default:
+                self.configure(f"SAMPLE_URL={default}\nSAMPLE_API_KEY={self.secret}")
+            for flags in ([], ["--key-env", "SAMPLE_API_KEY"]):
+                self.invoke("info", "--env-file", str(other), *flags, code=2)
+                self.assertEqual(self.methods(), [])
+
+        # 两个文件明确指向同一站点，环境变量仍可更新该站点的凭据。
+        self.configure(f"SAMPLE_URL={self.url}/")
+        self.invoke("info", "--env-file", str(other))
+        self.assertEqual(self.server.calls[0][1]["Authorization"], "Bearer " + self.secret)
+
+    def test_tls_and_options_belong_to_selected_site(self):
+        settings = "\nSAMPLE_TLS_VERIFY=false\nSAMPLE_CA_CERT=sample.crt\nSAMPLE_ENDPOINT_ID=7"
+        with patch.object(MockService, "spec", ConfigSpec("sample", "SAMPLE", options=("ENDPOINT_ID",))):
+            self.configure("SAMPLE_URL=https://a.example.invalid" + settings)
+            self.invoke("call", "find", "--dry-run")
+            self.assertTrue(self.cli.config.verify)
+            self.assertIsNone(self.cli.config.ca)
+            self.assertEqual(self.cli.config.options, {})
+            self.configure("SAMPLE_URL=" + self.url + settings)
+            self.invoke("call", "find", "--dry-run")
+            self.assertFalse(self.cli.config.verify)
+            self.assertEqual(self.cli.config.ca, "sample.crt")
+            self.assertEqual(self.cli.config.options, {"ENDPOINT_ID": "7"})
+        self.assertEqual(self.methods(), [])
+
+    def test_repeated_main_resolves_profile_and_rebuilds_clients(self):
+        cli = MockService()
+        self.server.session = uuid.uuid4().hex
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["info"]), 0)
+            self.assertEqual(self.methods()[-1], "DELETE")
+            self.server.calls.clear()
+            self.assertEqual(cli.main(["--profile", "missing", "info"]), 2)
+            self.assertEqual(self.methods(), [])
+            self.assertIsNone(cli.config)
+            self.assertIsNone(cli.mcp)
+            self.assertIsNone(cli.http)
+            replacement = uuid.uuid4().hex
+            os.environ.update(SAMPLE_OTHER_URL=self.url, SAMPLE_OTHER_API_KEY=replacement)
+            self.assertEqual(cli.main(["info", "--profile", "other"]), 0)
+            self.assertEqual(self.server.calls[0][1]["Authorization"], "Bearer " + replacement)
+            self.assertNotIn(self.secret, cli.redactor.values)
+
     def test_split_token_and_profile_alias(self):
         with patch.object(MockService, "spec", ConfigSpec("sample", "SAMPLE", "API_TOKEN", split_token=True)):
             os.environ["SAMPLE_TOKEN_ID"] = "test"
@@ -255,6 +303,8 @@ class ContractTest(unittest.TestCase):
             MockService, "spec", ConfigSpec("sample", "SAMPLE", aliases={"URL": ("SAMPLE_ALT_URL",)})
         ):
             self.invoke("info", "--profile", "alt", code=2)
+            os.environ["SAMPLE_ALT_URL"] = "https://a.example.invalid"
+            self.invoke("info", code=2)
 
     def test_doctor_and_tls(self):
         report = self.invoke("doctor", service=RestService)
@@ -357,6 +407,30 @@ class ContractTest(unittest.TestCase):
             self.invoke("info", code=1)
         with patch.object(MockService, "inspect", side_effect=KeyboardInterrupt()):
             self.invoke("info", code=130)
+
+    def test_service_key_fields_blocked_and_redacted(self):
+        for field in ("ROLLBOOK_KEY", "QNAP_MCP_KEY", "MOVIEPILOT_MCP_KEY", "sample-backup-key"):
+            with self.subTest(field=field):
+                value = uuid.uuid4().hex
+                payload = {"nested": [{field: value}]}
+                params = {"name": "find", "arguments": payload}
+                request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
+                self.server.calls.clear()
+                for flags in ([], ["--dry-run"], ["--raw"]):
+                    self.invoke("call", "find", json.dumps(payload), *flags, code=4)
+                    self.assertNotIn(value, self.out + self.err)
+                response = self.invoke("stdio", stdin=json.dumps(request))[0]
+                self.assertEqual(response["error"]["code"], -32004)
+                self.assertEqual(self.methods(), [])
+                self.server.result = {
+                    "structuredContent": payload,
+                    "content": [{"text": json.dumps(payload)}, {"text": f"{field}={value}"}],
+                }
+                self.invoke("call", "find", "--raw")
+                self.assertNotIn(value, self.out + self.err)
+                self.assertIn(MASK, self.out)
+                self.assertNotIn(value, Redactor().text(f"错误 {field}: {value}"))
+        self.assertEqual(Redactor().clean({"monkey": "ok"}), {"monkey": "ok"})
 
     def test_preview_confirmation_and_no_go(self):
         args = '{"node":"test","id":42}'

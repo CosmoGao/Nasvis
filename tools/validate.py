@@ -14,16 +14,26 @@ from build_skills import NAME, ROOT, build
 
 LICENSE_SHA = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 LIMIT = 1024 * 1024
+SUITE_FILES = (
+    "README.md",
+    "README.en.md",
+    "LICENSE",
+    "NOTICE",
+    "installers/install.sh",
+    "installers/install.ps1",
+    "examples/env.example",
+    "examples/profiles.env.example",
+)
 RULES = {
     "私网地址": r"(?<![\d.])(?:10\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])|192\.168)"
-    r"(?:\.\d{1,3}){2}(?![\d.])|(?<![\w:])f[cd][\da-f]{2}:[\da-f:]+:",
+    r"(?:\.\d{1,3}){2}(?!\d|\.\d)|(?<![\w:])f[cd][\da-f]{2}:[\da-f:]+:",
     "本机路径": r"(?:/(?:share|Users|home|volume\d+|mnt|Volumes)/|[a-z]:[\\/]+Users[\\/]+)[\w.-]+",
     "内部链接": r"(?:mention|file)://|\b(?!env\.local\b)[\w.-]+\.(?:local|lan|internal)\b",
     "凭据": r"\bdk_live_[\w-]+|\bPVEAPIToken=[^\s'\x22]+|eyJ[\w-]+\.[\w-]+\.[\w-]+|"
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:gh[pousr]_|github_pat_)[\w]{10,}|"
     r"https?://[^/\s]+:[^/\s]+@|\bBearer\s+(?!REPLACE_ME\b)[\w.-]{10,}",
     "明文配置": r"""(?m)^\s*(?:export\s+)?(?:\w+_)?(?:API_KEY|TOKEN|SECRET|KEY|PASSWORD|COOKIE)"""
-    r"""\s*=\s*["']?(?!REPLACE_ME\b|["'$<\s])[\w+/.-]{6,}\s*["']?\s*(?:#.*)?$""",
+    r"""\s*=\s*["']?(?!REPLACE_ME(?:["']?\s*(?:#.*)?$)|["'$<\s])[\w+/.@!=-]{6,}\s*["']?\s*(?:#.*)?$""",
     "许可": r"GNU (?:Affero )?General Public License|(?:SPDX-License-Identifier|license)[:=]\s*['\x22]?[AL]?GPL\b",
 }
 UNAVAILABLE = {"tomllib", "distutils", "imp", "asyncore", "asynchat", "smtpd"}
@@ -139,7 +149,7 @@ def frontmatter(document, name):
     return metadata
 
 
-def skill_files(directory, script):
+def skill_files(directory, script, scanned):
     paths = []
     total = 0
     for path in sorted(directory.rglob("*")):
@@ -156,11 +166,13 @@ def skill_files(directory, script):
             )
         ):
             raise ValueError("分发目录含未声明文件或嵌套 Skill")
-        size = path.stat().st_size
+        if path not in scanned:
+            raise ValueError("Skill 含未通过仓库扫描的文件，请检查忽略规则")
+        data = scanned[path]
+        size = len(data)
         total += size
         if size >= LIMIT or total >= 8 * LIMIT:
             raise ValueError("超出 Skill 体积上限")
-        data = path.read_bytes()
         if b"\0" in data:
             raise ValueError("禁止二进制文件")
         text = data.decode("utf-8")
@@ -168,9 +180,9 @@ def skill_files(directory, script):
             audit_python(text)
         paths.append(path)
     doc = directory / "SKILL.md"
-    if doc not in paths or doc.stat().st_size >= 10 * 1024:
+    if doc not in paths or len(scanned[doc]) >= 10 * 1024:
         raise ValueError("SKILL.md 缺失或过大")
-    metadata = frontmatter(doc.read_text(encoding="utf-8"), directory.name)
+    metadata = frontmatter(scanned[doc].decode("utf-8").replace("\r\n", "\n"), directory.name)
     return paths, metadata["version"]
 
 
@@ -187,10 +199,10 @@ def repository_files(root):
     ]
 
 
-def smoke(script):
+def smoke(script, content):
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / script.name
-        target.write_bytes(script.read_bytes())
+        target.write_bytes(content)
         env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "PATH") if k in os.environ}
         env["NASVIS_CONFIG_DIR"] = tmp
         interpreter = os.environ.get("NASVIS_TEST_PYTHON", sys.executable)
@@ -212,13 +224,15 @@ def smoke(script):
                 raise ValueError("缺配置时诊断不完整")
 
 
-def validate(root):
+def validated_release(root):
+    """只保留实际通过扫描的分发字节，避免打包时重新读入未检查的文件。"""
     license_data = (root / "LICENSE").read_bytes().replace(b"\r\n", b"\n")
     notice = (root / "NOTICE").read_text(encoding="utf-8")
     if hashlib.sha256(license_data).hexdigest() != LICENSE_SHA or not all(
         word in notice for word in ("Copyright", "Nasvis", "Apache License 2.0")
     ):
         raise ValueError("许可或归属声明无效")
+    scanned = {}
     for path in repository_files(root):
         if path.is_symlink() or not path.is_file():
             raise ValueError("仓库文件缺失或为符号链接")
@@ -226,8 +240,11 @@ def validate(root):
         scan(relative, "文件名")
         if path.name == "env" or path.name.endswith((".env", ".pem", ".key", ".p12", ".pfx")):
             raise ValueError("仓库中禁止提交私有配置或凭据文件")
-        content = path.read_text(encoding="utf-8")
+        data = path.read_bytes()
+        content = data.decode("utf-8")
         scan(content, relative)
+        if relative.startswith("skills/") or relative in SUITE_FILES:
+            scanned[path] = data
         if relative.startswith("src/") and path.suffix == ".py":
             audit_python(content, source=True)
     services = build(root, check=True)
@@ -239,10 +256,14 @@ def validate(root):
         if name not in services and name != "nasvis-ops":
             raise ValueError("Skill 缺少服务声明")
         script = services[name][1] if name in services else None
-        skills[name] = skill_files(directory, script)
+        skills[name] = skill_files(directory, script, scanned)
         if script:
-            smoke(script)
-    return skills
+            smoke(script, scanned[script])
+    return skills, scanned
+
+
+def validate(root):
+    return validated_release(root)[0]
 
 
 if __name__ == "__main__":

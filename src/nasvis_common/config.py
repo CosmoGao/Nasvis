@@ -123,6 +123,33 @@ def service_url(value):
     raise Failure(Exit.CONFIG, "请配置有效的服务 URL，不含凭据、参数或片段")
 
 
+def site_values(layers, spec):
+    """先确定地址，再检查凭据归属。只对同一站点按字段取优先值。"""
+    addresses = {label: service_url(layer["URL"]) for label, layer in layers if "URL" in layer}
+    owner = next(iter(addresses), None)
+    url = addresses.get(owner)
+    defaults = {value for label, value in addresses.items() if label != "env-file"}
+    unbound = url is not None and defaults != {url}
+    values, sources = {}, {}
+    for label, layer in layers:
+        address = addresses.get(label)
+        if spec.auth in layer and spec.auth not in values:
+            # 无地址的高优先级凭据可覆盖唯一的默认站点，但不能被显式文件重定向。
+            if address is None and ("URL" in values or unbound):
+                raise Failure(Exit.CONFIG, "无法确定凭据归属，请在同一来源指定地址和凭据")
+            if address is not None and address != url:
+                raise Failure(Exit.CONFIG, "地址与凭据来源不匹配，请同时指定同站点凭据")
+        # 不继承其他站点的 TLS、CA 或端点选项。多地址时也不能猜测无地址层的归属。
+        if address is not None and address != url:
+            continue
+        for key, value in layer.items():
+            if address is None and (unbound or "URL" in values) and key not in ("timeout", "ca"):
+                continue
+            if key not in values:
+                values[key], sources[key] = value, label
+    return values, sources
+
+
 def load_config(spec, args, redactor, warn):
     profile = args.profile
     if profile is not None and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_]{0,63}", profile):
@@ -130,10 +157,12 @@ def load_config(spec, args, redactor, warn):
     names = spec.names(profile)
     allowed = {name for group in names.values() for name in group}
     directory = config_dir(os.environ, os.name)
-    values, sources = {}, {}
+    layers = []
 
-    def merge(label, data, mapping):
+    def collect(label, data, mapping):
         layer = {}
+        if len({service_url(data[k]) for k in mapping["URL"] if k in data}) > 1:
+            raise Failure(Exit.CONFIG, "同一来源存在多个站点地址，请检查服务别名")
         for key, candidates in mapping.items():
             for name in candidates:
                 if name in data:
@@ -147,33 +176,27 @@ def load_config(spec, args, redactor, warn):
             redactor.register(layer[spec.auth])
             if spec.split_token:
                 redactor.register(layer[spec.auth].partition("=")[2])
-        # 高优先级地址不能把低优先级站点的凭据带到新地址。
-        if (
-            "URL" in values
-            and spec.auth not in values
-            and spec.auth in layer
-            and values["URL"].rstrip("/") != layer.get("URL", "").rstrip("/")
-        ):
-            raise Failure(Exit.CONFIG, "地址与凭据来源不匹配，请同时指定同站点凭据")
-        for key, value in layer.items():
-            if key not in values:
-                values[key], sources[key] = value, label
+        layers.append((label, layer))
 
+    environment = names.copy()
     if args.key_env is not None:
         if args.key_env not in names[spec.auth] or not os.environ.get(args.key_env):
             raise Failure(Exit.CONFIG, "请指定本服务和站点已设置的密钥环境变量名")
-        merge("key-env", os.environ, {spec.auth: (args.key_env,)})
-    merge("environment", os.environ, names)
+        environment[spec.auth] = (args.key_env,)
+    collect("environment", os.environ, environment)
     if args.env_file is not None:
-        merge("env-file", read_env(Path(args.env_file), allowed, warn, True), names)
+        collect("env-file", read_env(Path(args.env_file), allowed, warn, True), names)
     if profile:
         dedicated = spec.names(None)
         path = directory / f"{spec.service}.{profile}.env"
         keys = {name for group in dedicated.values() for name in group}
-        merge("profile", read_env(path, keys, warn), dedicated)
+        collect("profile", read_env(path, keys, warn), dedicated)
     for label, filename in (("service", spec.service + ".env"), ("global", "env")):
-        merge(label, read_env(directory / filename, allowed, warn), names)
+        collect(label, read_env(directory / filename, allowed, warn), names)
 
+    values, sources = site_values(layers, spec)
+    if args.key_env is not None:
+        sources[spec.auth] = "key-env"
     key = values.get(spec.auth)
     if not key or re.search(r"[\r\n\x00]", key):
         raise Failure(Exit.CONFIG, "缺少有效凭据，请检查所选站点的 " + names[spec.auth][0])

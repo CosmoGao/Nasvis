@@ -1,5 +1,6 @@
 """所有服务、违规样本和压缩包只存在于测试自己的临时工作树。"""
 
+import base64
 import hashlib
 import json
 import os
@@ -7,17 +8,21 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
 import zipfile
+from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 
 from build_skills import build
 from package_release import package
-from validate import LIMIT, audit_python, scan, validate
+from test_common import Handler
+from validate import LIMIT, audit_python, scan, validate, validated_release
 
 SOURCE = """from nasvis_common.cli_base import Service
 from nasvis_common.config import ConfigSpec
@@ -29,7 +34,7 @@ SKILL = "sample-mcp"
 class Sample(Service):
     spec = ConfigSpec("sample", "SAMPLE")
     mcp_path = "/mcp"
-    operations = {"remove": Operation("L2", target=("id",))}
+    operations = {"find": Operation("L0"), "remove": Operation("L2", target=("id",))}
 
 
 if __name__ == "__main__":
@@ -147,8 +152,9 @@ class BuildTest(unittest.TestCase):
 
     def test_scan(self):
         for octets in ((10, 0, 0, 1), (172, 31, 20, 1), (192, 168, 1, 2)):
-            with self.assertRaises(ValueError):
-                scan(".".join(map(str, octets)), "example.md")
+            for suffix in ("", ".", "。"):
+                with self.assertRaises(ValueError):
+                    scan(".".join(map(str, octets)) + suffix, "example.md")
         for text in (
             "/" + "Users" + "/sample",
             "/" + "share" + "/folder",
@@ -160,14 +166,99 @@ class BuildTest(unittest.TestCase):
             "SPDX-License-" + "Identifier: " + "G" + "PL-3.0",
             "https:" + "//sample" + ".invalid",
             "SAMPLE_KEY=" + "generated",
+            "PVE_API_" + "TOKEN=demo@sample!test=" + uuid.uuid4().hex,
+            "SAMPLE_" + "API_KEY=" + base64.b64encode(uuid.uuid4().bytes).decode("ascii"),
         ):
             with self.assertRaises(ValueError):
                 scan(text, "example.md")
         scan("https://lab.example.invalid\nhttps://192.0.2.1\n", "example.md")
+        scan('export SAMPLE_API_KEY="REPLACE_ME" # example', "env.example")
         build(self.root)
         (self.root / "extra.md").write_text("/" + "home" + "/sample", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "本机路径"):
             validate(self.root)
+
+    def test_ignored_files_excluded_from_release(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        shutil.copyfile(ROOT / ".gitignore", self.root / ".gitignore")
+        build(self.root)
+        hidden = self.skill / "references/lab.env.md"
+        hidden.parent.mkdir()
+        hidden.write_text("local only", encoding="utf-8")
+        subprocess.run(["git", "check-ignore", "-q", str(hidden)], cwd=self.root, check=True)
+        output = self.root / "dist"
+        for name in ("sample-mcp", None):
+            with self.assertRaisesRegex(ValueError, "未通过仓库扫描"):
+                package(self.root, output, name)
+            self.assertFalse(output.exists())
+        hidden.unlink()
+        with (self.root / ".gitignore").open("a", encoding="utf-8") as stream:
+            stream.write("\nREADME.md\n")
+        (self.root / "README.md").write_text("local only", encoding="utf-8")
+        package(self.root, output)
+        with zipfile.ZipFile(output / "nasvis-suite-v0.1.0.zip") as archive:
+            self.assertNotIn("README.md", archive.namelist())
+
+    def test_archive_uses_scanned_bytes(self):
+        build(self.root)
+        snapshot = validated_release(self.root)
+        self.document.write_text("changed", encoding="utf-8")
+        output = self.root / "dist"
+        with patch("package_release.validated_release", return_value=snapshot):
+            package(self.root, output)
+        for path in output.glob("*.zip"):
+            with zipfile.ZipFile(path) as archive:
+                doc = next(item for item in archive.namelist() if item.endswith("SKILL.md"))
+                self.assertEqual(archive.read(doc).decode().splitlines(), DOCUMENT.splitlines())
+
+    def test_packaged_site_and_secret_isolation(self):
+        build(self.root)
+        output = self.root / "dist"
+        package(self.root, output, "sample-mcp")
+        with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(next(output.glob("*.zip"))) as archive:
+            archive.extractall(tmp)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.addCleanup(server.server_close)
+            server.session = server.rpc_error = None
+            server.errors, server.calls, server.sse = {}, [], False
+            marker = uuid.uuid4().hex
+            server.result = {"structuredContent": {"ROLLBOOK_KEY": marker}}
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(server.shutdown)
+            address = f"http://127.0.0.1:{server.server_port}"
+            secret = uuid.uuid4().hex
+            for filename, url, key in (
+                ("sample.env", "https://a.example.invalid", secret),
+                ("other", address, uuid.uuid4().hex),
+            ):
+                path = Path(tmp) / filename
+                path.write_text(f"SAMPLE_URL={url}\nSAMPLE_API_KEY={key}", encoding="utf-8")
+                path.chmod(0o600)
+            python = os.environ.get("NASVIS_TEST_PYTHON", sys.executable)
+            env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "PATH") if k in os.environ}
+            env.update(NASVIS_CONFIG_DIR=tmp, NO_PROXY="*", SAMPLE_API_KEY=secret)
+
+            def invoke(*args):
+                return subprocess.run(
+                    [python, "-I", "-S", "sample-mcp/scripts/sample_mcp.py", *args],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    check=False,
+                    timeout=15,
+                )
+
+            self.assertEqual(invoke("info", "--env-file", "other").returncode, 2)
+            self.assertFalse(server.calls)
+            del env["SAMPLE_API_KEY"]
+            result = invoke("call", "find", "--raw", "--env-file", "other")
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(
+                json.loads(result.stdout)["result"]["structuredContent"]["ROLLBOOK_KEY"], "[REDACTED]"
+            )
+            self.assertNotIn(marker.encode(), result.stdout + result.stderr)
 
     def test_standalone_and_reproducible_packages(self):
         governance = self.root / "skills/nasvis-ops"

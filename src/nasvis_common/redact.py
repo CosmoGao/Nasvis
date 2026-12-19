@@ -6,7 +6,7 @@ from urllib.parse import quote, quote_plus
 
 MASK = "[REDACTED]"
 SENSITIVE = re.compile(
-    r"(?i)(?:^key$|api[-_]?key|private[-_]?key|access[-_]?key|password|passwd|pwd|"
+    r"(?i)(?:(?:^|[-_])key$|api[-_]?key|private[-_]?key|access[-_]?key|password|passwd|pwd|"
     r"authorization|credential|secret|token|cookie|session[-_]?id|^env(?:ironment)?$)"
 )
 AUTH_VALUE = re.compile(
@@ -14,7 +14,7 @@ AUTH_VALUE = re.compile(
     \b(?:bearer|basic)\s+[^\s"',}]+ | \bpveapitoken\s*=\s*[^\s"',}]+ |
     \bdk_live_[\w.-]+ | \beyJ[\w-]+\.[\w-]+\.[\w-]+ |
     https?://[^/\s]+@ |
-    (?<![\w-])[\w-]*(?:api[-_]?key|password|passwd|pwd|authorization|secret|token|cookie|session[-_]?id|\bkey)
+    (?<![\w-])[\w-]*(?:api[-_]?key|password|passwd|pwd|authorization|secret|token|cookie|session[-_]?id|(?:[-_]|\b)key)
     ["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\n,;&}]+)
     """
 )
