@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AUTO-GENERATED — DO NOT EDIT DIRECTLY
-# Source SHA-256: 3ba9553aebd8e5e1b98627463674eb61b77db0780adf142b7fe9a781afd684be
+# Source SHA-256: 2425fe710245bf1d328408b6e3fc12659d89b582524f488735669cc0f10164c1
 from __future__ import annotations
 
 # ---- errors.py ----
@@ -932,12 +932,20 @@ from urllib.parse import quote, urlencode, urlsplit
 SKILL = "pve"
 API_ROOT = "/api2/json"
 GUEST = "/nodes/{node}/{kind}/{vmid}"
+NODE_PATTERN = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+# 节点、进程号、进程启动时刻、任务启动时刻、任务类型、对象和发起者。
+# 长时间运行的节点上，进程启动时刻可达九位十六进制。非实例任务的对象可以为空。
+UPID_PATTERN = (
+    rf"UPID:({NODE_PATTERN}):"
+    r"[0-9a-fA-F]{8}:[0-9a-fA-F]{8,9}:[0-9a-fA-F]{8}:"
+    r"([A-Za-z0-9_.+-]+):([A-Za-z0-9_.@!+-]*):[A-Za-z0-9_.@!+-]+:"
+)
 PVE_FIELDS = {
-    "node": {"type": "string", "pattern": r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"},
+    "node": {"type": "string", "pattern": NODE_PATTERN},
     "kind": {"type": "string", "enum": ["qemu", "lxc"], "default": "qemu"},
     "vmid": {"type": "string", "pattern": r"[1-9][0-9]{2,8}"},
     "snapname": {"type": "string", "pattern": r"[A-Za-z][A-Za-z0-9_-]{0,39}"},
-    "upid": {"type": "string", "pattern": r"UPID:[A-Za-z0-9-]+:[A-Za-z0-9_.:@!+-]{1,512}"},
+    "upid": {"type": "string", "pattern": UPID_PATTERN, "maxLength": 512},
     "type": {"type": "string", "enum": ["vm", "storage", "node"]},
     "start": {"type": "integer", "minimum": 0, "maximum": 2**31 - 1},
     "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
@@ -1030,12 +1038,39 @@ def api_operation(method, path, text):
     raise Failure(Exit.SAFETY, "方法或路径不在 PVE 白名单中，请检查 ops")
 
 
-def valid_upid(node, upid):
-    return (
-        isinstance(upid, str)
-        and upid.startswith(f"UPID:{node}:")
-        and re.fullmatch(PVE_FIELDS["upid"]["pattern"], upid)
-    )
+def task_identity(node, upid, code=Exit.SERVICE):
+    if isinstance(upid, str) and len(upid) <= PVE_FIELDS["upid"]["maxLength"]:
+        match = re.fullmatch(UPID_PATTERN, upid)
+        if match and match[1] == node:
+            return match[2], match[3]
+    raise Failure(code, "UPID 格式或节点不符，请用 tasks 复核，勿重复提交")
+
+
+def check_submission(name, arguments, upid):
+    worker, target = task_identity(arguments["node"], upid)
+    prefix = "vz" if arguments.get("kind") == "lxc" else "qm"
+    suffix = {
+        "snapshot-create": "snapshot",
+        "snapshot-rollback": "rollback",
+        "snapshot-delete": "delsnapshot",
+    }.get(name, name.removeprefix("vm-"))
+    # HA 管理的实例由集群代执行，硬停止与优雅关机均可能返回 hastop。
+    ha = {"vm-start": "hastart", "vm-stop": "hastop", "vm-shutdown": "hastop"}
+    if target != arguments["vmid"] or worker not in (prefix + suffix, ha.get(name)):
+        raise Failure(Exit.SERVICE, "UPID 的对象或动作不符，请用 tasks 复核，勿重复提交")
+
+
+def check_task_status(arguments, state):
+    worker, target = task_identity(arguments["node"], arguments["upid"])
+    if (
+        not isinstance(state, dict)
+        or state.get("upid") != arguments["upid"]
+        or state.get("node") != arguments["node"]
+        or state.get("type") != worker
+        or type(state.get("id")) not in (str, int)
+        or str(state["id"]) != target
+    ):
+        raise Failure(Exit.SERVICE, "任务身份缺失或不符，请用 tasks 复核，勿重复提交")
 
 
 class PveService(Service):
@@ -1109,8 +1144,8 @@ class PveService(Service):
                 raise Failure(Exit.CONFIG, "分页参数越界")
         if arguments.get("snapname") == "current":
             raise Failure(Exit.SAFETY, "禁止使用当前状态占位名 current")
-        if "upid" in arguments and not valid_upid(arguments.get("node"), arguments["upid"]):
-            raise Failure(Exit.CONFIG, "UPID 与节点不匹配")
+        if "upid" in arguments:
+            task_identity(arguments.get("node"), arguments["upid"], Exit.CONFIG)
         if getattr(self.args, "wait", False) and op.level == "L0" and name != "task-status":
             raise Failure(Exit.CONFIG, "仅变更或任务状态支持 --wait")
         seconds = getattr(self.args, "wait_timeout", None)
@@ -1157,7 +1192,9 @@ class PveService(Service):
                 raise Failure(exc.code, "请核对主机名并将可信集群根证书导出到 PVE_CA_CERT") from None
             raise
         if not isinstance(response, dict) or response.get("data") is None or response.get("errors"):
-            raise Failure(Exit.SERVICE, "PVE 返回错误或缺少 data，请检查任务和服务状态")
+            raise Failure(Exit.SERVICE, "PVE 返回错误或缺少 data，请复核任务和服务状态，勿重复提交")
+        if name == "task-status":
+            check_task_status(arguments, response["data"])
         return response
 
     def inspect(self):
@@ -1181,11 +1218,9 @@ class PveService(Service):
         response = self.request(name, arguments)
         data = response["data"]
         if operation.level != "L0":
-            node = arguments["node"]
-            if not valid_upid(node, data):
-                raise Failure(Exit.SERVICE, "未收到匹配节点的 UPID，请先查 tasks，勿重复提交")
+            check_submission(name, arguments, data)
             if self.args.wait:
-                return self.wait_task(node, data)
+                return self.wait_task(arguments["node"], data)
             return response if self.args.raw else {"upid": data, "status": "submitted"}
         if name == "resources" and self.args.command in ("vms", "lxcs"):
             kind = "qemu" if self.args.command == "vms" else "lxc"
@@ -1208,16 +1243,10 @@ class PveService(Service):
                 state = response["data"]
                 if time.monotonic() >= deadline:
                     break
-                if (
-                    not isinstance(state, dict)
-                    or state.get("upid", upid) != upid
-                    or state.get("node", node) != node
-                ):
-                    raise Failure(Exit.SERVICE, "任务响应与请求不符")
                 if state.get("status") == "stopped":
                     if state.get("exitstatus") != "OK":
                         raise Failure(Exit.SERVICE, "任务未成功，请查 task-log")
-                    return response if self.args.raw else {"upid": upid, **state}
+                    return response if self.args.raw else state
                 if state.get("status") != "running":
                     raise Failure(Exit.SERVICE, "无法识别任务状态")
                 time.sleep(min(1, max(0, deadline - time.monotonic())))

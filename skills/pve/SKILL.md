@@ -116,7 +116,8 @@ python3 scripts/pve_cli.py api DELETE /nodes/demo/qemu/101/snapshot/before_updat
 ## 避坑、零密钥与审计
 
 - 不接受明文密钥参数，不在聊天中索要令牌。即使使用脱敏的 `--raw` 也不要转发完整响应、UPID、配置或日志。
-- 变更只提交一次。未等待时 `submitted` 仅表示收到 UPID。用 `--wait` 轮询到 `stopped` 且 `exitstatus` 为 `OK` 才算任务成功。
+- 变更只提交一次。`submitted` 表示收到结构完整且节点、VMID、任务类型与请求相符的 UPID。高可用模式下，硬停止和优雅关机都可能返回 `hastop`。快照任务的 UPID 不含快照名，须另查快照列表。
+- 每次查状态都核对 `upid`、`node`、`type` 和 `id`。缺失或冲突时返回 1，先查 `tasks` 和实际对象，勿重复提交。`--wait` 还要求任务到达 `stopped` 且 `exitstatus` 为 `OK`。
 - 等待默认 300 秒，可用 `--wait-timeout` 调整。超时、中断或结果异常时保留任务标识，用 `task-status` 和 `task-log` 排查，禁止盲目重试。
 - 退出码依次为成功 0、服务或任务失败 1、配置或参数 2、权限 3、安全拦截 4、网络或超时 5、限流或冲突 6、中断 130。
 - 再查实例状态、快照列表及业务健康。结果不符时停止变更，恢复动作须重新分级和授权。

@@ -28,10 +28,17 @@ from services.pve import PveService
 NODE = "/nodes/demo"
 VM = NODE + "/qemu/101"
 CT = NODE + "/lxc/102"
-JOB = "UPID:demo:00000001:00000002:00000003:qmstart:101:observer@pve!demo:"
-TASK = NODE + "/tasks/" + quote(JOB, safe="")
-FINISHED = {"status": "stopped", "exitstatus": "OK", "upid": JOB}
 SCOPE = {"/vms/101": {"VM.Audit": 0}}
+
+
+def job(worker, vmid):
+    return f"UPID:demo:00000001:00000002:00000003:{worker}:{vmid}:observer@pve!demo:"
+
+
+JOB = job("qmstart", 101)
+TASK = NODE + "/tasks/" + quote(JOB, safe="")
+RUNNING = {"upid": JOB, "node": "demo", "type": "qmstart", "id": "101", "status": "running"}
+FINISHED = {**RUNNING, "status": "stopped", "exitstatus": "OK"}
 
 
 class PveHandler(BaseHTTPRequestHandler):
@@ -202,13 +209,15 @@ class PveTest(unittest.TestCase):
             ("snapshots demo 102 --type lxc", CT + "/snapshot"),
             ("storages demo", NODE + "/storage"),
             ("tasks demo", NODE + "/tasks"),
-            ("task-status demo " + JOB, TASK + "/status"),
             ("task-log demo " + JOB + " --start 2 --limit 5", TASK + "/log?start=2&limit=5"),
         ]:
             with self.subTest(command=command):
                 self.reply({"ok": True})
                 self.assertEqual(self.invoke(*command.split()), {"ok": True})
                 self.check_calls(("GET", path))
+        self.reply(RUNNING)
+        self.assertEqual(self.invoke("task-status", "demo", JOB), RUNNING)
+        self.check_calls(("GET", TASK + "/status"))
         for command, kind in (("vms", "qemu"), ("lxcs", "lxc")):
             self.reply([{"type": "qemu"}, {"type": "lxc"}])
             self.assertEqual(self.invoke(command), [{"type": kind}])
@@ -236,8 +245,9 @@ class PveTest(unittest.TestCase):
             self.assertEqual(plan["level"], "L1")
             self.assertEqual(plan, self.invoke("--dry-run", "api", "POST", path))
             self.check_calls()
-            self.reply(JOB)
-            self.assertEqual(self.invoke(*args), {"upid": JOB, "status": "submitted"})
+            upid = job("vz" + action, 102)
+            self.reply(upid)
+            self.assertEqual(self.invoke(*args), {"upid": upid, "status": "submitted"})
             self.check_calls(("POST", path))
         for cmd in (
             ["snapshot-create", "demo", "101", "pre"],
@@ -245,16 +255,28 @@ class PveTest(unittest.TestCase):
         ):
             self.assertEqual(self.invoke(*cmd, "--dry-run")["target"], "demo/101/pre")
             self.check_calls()
-            self.reply(JOB)
+            self.reply(job("qmsnapshot", 101))
             self.invoke(*cmd)
             self.check_calls(("POST", VM + "/snapshot", b"snapname=pre"))
 
     def test_l2_both_entries(self):
-        for command, method, path, target in [
-            ("vm-stop demo 102 --type lxc", "POST", CT + "/status/stop", "demo/102"),
-            ("vm-reset demo 101", "POST", VM + "/status/reset", "demo/101"),
-            ("snapshot-delete demo 101 pre", "DELETE", VM + "/snapshot/pre", "pre"),
-            ("snapshot-rollback demo 102 pre --type lxc", "POST", CT + "/snapshot/pre/rollback", "pre"),
+        for command, method, path, target, upid in [
+            ("vm-stop demo 102 --type lxc", "POST", CT + "/status/stop", "demo/102", job("vzstop", 102)),
+            ("vm-reset demo 101", "POST", VM + "/status/reset", "demo/101", job("qmreset", 101)),
+            (
+                "snapshot-delete demo 101 pre",
+                "DELETE",
+                VM + "/snapshot/pre",
+                "pre",
+                job("qmdelsnapshot", 101),
+            ),
+            (
+                "snapshot-rollback demo 102 pre --type lxc",
+                "POST",
+                CT + "/snapshot/pre/rollback",
+                "pre",
+                job("vzrollback", 102),
+            ),
         ]:
             for args in (command.split(), ["api", method, path]):
                 with self.subTest(args=args):
@@ -263,7 +285,7 @@ class PveTest(unittest.TestCase):
                     self.invoke(*args, code=4)
                     self.invoke(*args, "--confirm", target + "2", code=4)
                     self.check_calls()
-                    self.reply(JOB)
+                    self.reply(upid)
                     self.invoke(*args, "--confirm", target)
                     self.check_calls((method, path))
 
@@ -324,7 +346,7 @@ class PveTest(unittest.TestCase):
         self.check_calls(("POST", VM + "/status/start"))
 
     def test_wait_success_and_resume(self):
-        self.reply(JOB, {"status": "running", "exitstatus": "OK"}, FINISHED)
+        self.reply(JOB, {**RUNNING, "exitstatus": "OK"}, FINISHED)
         with patch("services.pve.time.sleep") as sleep:
             result = self.invoke("api", "POST", VM + "/status/start", "--wait")
             sleep.assert_called_once()
@@ -334,17 +356,91 @@ class PveTest(unittest.TestCase):
         self.assertEqual(self.invoke("task-status", "demo", JOB, "--wait", "--raw"), {"data": FINISHED})
         self.check_calls(("GET", TASK + "/status"))
 
-    def test_wait_failed_or_unknown(self):
-        for bad in (None, "no-task", "UPID:demo:../bad", JOB.replace("demo:", "other:")):
+    def test_invalid_upid(self):
+        for bad in (
+            None,
+            "no-task",
+            "UPID:demo:x",
+            "UPID:demo:../bad",
+            JOB.replace("demo:", "other:"),
+            JOB[:-1],
+            JOB.replace("00000001", "0000000G"),
+            JOB.replace("00000002", "2"),
+            JOB.replace("00000003", ""),
+            job("", 101),
+            JOB.replace("observer@pve!demo", ""),
+        ):
             self.reply(bad)
-            self.invoke("vm-start", "demo", "101", "--wait", code=1)
+            self.invoke("vm-start", "demo", "101", code=1)
+            self.assertFalse(self.out)
             self.check_calls(("POST", VM + "/status/start"))
+            if bad:
+                self.invoke("task-status", "demo", bad, "--wait", code=2)
+                self.check_calls()
+
+    def test_wrong_task_after_write(self):
+        path = VM + "/status/stop"
+        for wrong in (
+            job("qmstart", 102),
+            job("qmstop", 102),
+            JOB,
+            job("vzstop", 101),
+            job("qmstop", ""),
+            job("hastart", 101),
+            job("unknown", 101),
+        ):
+            for args in (["api", "POST", path, "--wait"], ["vm-stop", "demo", "101", "--raw"]):
+                with self.subTest(wrong=wrong, args=args):
+                    self.reply(wrong)
+                    self.invoke(*args, "--confirm", "demo/101", code=1)
+                    self.assertFalse(self.out)
+                    self.assertIn("复核", self.err)
+                    self.check_calls(("POST", path))
+        self.reply(job("vzsnapshot", 102))
+        self.invoke("snapshot-delete", "demo", "102", "pre", "--type", "lxc", "--confirm", "pre", code=1)
+        self.check_calls(("DELETE", CT + "/snapshot/pre"))
+
+    def test_wait_matching_guest_and_ha(self):
+        for path, worker, vmid in [
+            (VM + "/status/stop", "qmstop", 101),
+            (VM + "/status/stop", "hastop", 101),
+            (CT + "/status/shutdown", "hastop", 102),
+            (CT + "/status/start", "hastart", 102),
+            (VM + "/snapshot/pre/rollback", "qmrollback", 101),
+        ]:
+            upid = job(worker, vmid).replace("00000002", "100000002")
+            result = {**FINISHED, "upid": upid, "type": worker, "id": vmid}
+            self.reply(upid, result)
+            confirm = "pre" if worker == "qmrollback" else f"demo/{vmid}"
+            self.assertEqual(self.invoke("api", "POST", path, "--confirm", confirm, "--wait"), result)
+            self.check_calls(("POST", path), ("GET", NODE + "/tasks/" + quote(upid, safe="") + "/status"))
+
+    def test_status_identity_required_on_every_read(self):
+        missing = [{k: v for k, v in FINISHED.items() if k != key} for key in ("upid", "node", "type", "id")]
         for state in [
-            {"status": "stopped", "exitstatus": self.secret},
-            {"status": "stopped"},
-            {"status": "paused", "exitstatus": "OK"},
-            {**FINISHED, "upid": "other"},
+            *missing,
+            {"status": "stopped", "exitstatus": "OK"},
+            {**FINISHED, "upid": JOB.replace("00000001", "00000009")},
             {**FINISHED, "node": "other"},
+            {**FINISHED, "id": 102},
+            {**FINISHED, "type": "qmstop"},
+            {**RUNNING, "id": "102"},
+        ]:
+            with self.subTest(state=state):
+                self.reply(JOB, state)
+                self.invoke("vm-start", "demo", "101", "--wait", code=1)
+                self.assertIn("复核", self.err)
+                self.assertFalse(self.out)
+                self.check_calls(("POST", VM + "/status/start"), ("GET", TASK + "/status"))
+        self.reply({**FINISHED, "type": "qmstop"})
+        self.invoke("api", "GET", NODE + "/tasks/" + JOB + "/status", "--raw", code=1)
+        self.check_calls(("GET", TASK + "/status"))
+
+    def test_wait_failed_or_unknown(self):
+        for state in [
+            {**FINISHED, "exitstatus": self.secret},
+            {**RUNNING, "status": "stopped"},
+            {**FINISHED, "status": "paused"},
         ]:
             self.reply(JOB, state)
             self.invoke("vm-start", "demo", "101", "--wait", code=1)
@@ -352,7 +448,7 @@ class PveTest(unittest.TestCase):
             self.check_calls(("POST", VM + "/status/start"), ("GET", TASK + "/status"))
 
     def test_wait_timeout(self):
-        self.reply(JOB, {"status": "running"})
+        self.reply(JOB, RUNNING)
         with patch("services.pve.time") as clock:
             clock.monotonic.return_value = 0
             clock.sleep.side_effect = lambda seconds: setattr(clock.monotonic, "return_value", seconds)
@@ -380,8 +476,8 @@ class PveTest(unittest.TestCase):
                 {"pve/SKILL.md", "pve/references/minimal-role.md", "pve/scripts/pve_cli.py"},
             )
             bundle.extractall(self.directory)
-        self.reply({"version": "8.2"}, SCOPE)
-        for args in (["version"], ["doctor"], ["vm-stop", "demo", "101", "--dry-run"]):
+
+        def run(*args, code=0):
             result = subprocess.run(
                 [self.runtime, "-I", "-S", "pve/scripts/pve_cli.py", *args, "--compact"],
                 cwd=self.directory,
@@ -390,13 +486,31 @@ class PveTest(unittest.TestCase):
                 timeout=15,
                 check=False,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, code, result.stderr)
             self.assertNotIn(self.secret.encode(), result.stdout + result.stderr)
-            payload = json.loads(result.stdout)
-            if args[0] == "version":
-                self.assertEqual(payload["contract"], "nasvis-cli/v1")
-            elif args[0] == "doctor":
-                self.assertFalse(payload["remediation"])
-            else:
-                self.assertEqual(payload["target"], "demo/101")
+            if code:
+                self.assertFalse(result.stdout)
+                self.assertIn("复核", result.stderr.decode())
+                return None
+            return json.loads(result.stdout)
+
+        self.reply({"version": "8.2"}, SCOPE)
+        self.assertEqual(run("version")["contract"], "nasvis-cli/v1")
+        self.assertFalse(run("doctor")["remediation"])
+        self.assertEqual(run("vm-stop", "demo", "101", "--dry-run")["target"], "demo/101")
         self.check_calls(("GET", "/version"), ("GET", "/access/permissions"))
+
+        path = VM + "/status/stop"
+        args = ("api", "POST", path, "--confirm", "demo/101", "--wait")
+        self.reply(job("qmstart", 102))
+        run(*args, code=1)
+        self.check_calls(("POST", path))
+        upid = job("qmstop", 101)
+        task_path = NODE + "/tasks/" + quote(upid, safe="") + "/status"
+        self.reply(upid, {"status": "stopped", "exitstatus": "OK"})
+        run(*args, code=1)
+        self.check_calls(("POST", path), ("GET", task_path))
+        stopped = {**FINISHED, "upid": upid, "type": "qmstop"}
+        self.reply(upid, stopped)
+        self.assertEqual(run(*args), stopped)
+        self.check_calls(("POST", path), ("GET", task_path))
