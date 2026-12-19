@@ -67,7 +67,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8" if sse else "application/json")
         self.end_headers()
-        if data is not None:
+        if isinstance(data, bytes):
+            self.wfile.write(data)
+        elif data is not None:
             text = json.dumps(data)
             if sse:
                 text = (
@@ -477,6 +479,27 @@ class ContractTest(unittest.TestCase):
             self.invoke("call", "find")
             if session:
                 self.assertNotIn(session, self.out)
+
+    def test_mcp_duplicate_fields_in_json_and_sse(self):
+        for fields in (
+            '"id":0,"id":2,"result":{}',
+            '"id":2,"result":{},"result":{}',
+            r'"id":2,"result":{"structuredContent":{"items":[{"id":0,"i\u0064":1}]}}',
+        ):
+            packet = ('{"jsonrpc":"2.0",' + fields + "}").encode()
+            for framing in (None, b"\n\n", b""):
+                with self.subTest(fields=fields, framing=framing):
+                    self.server.calls.clear()
+                    body = packet if framing is None else b"data: " + packet + framing
+                    self.server.errors["tools/call"] = [(200, body, {}, framing is not None)]
+                    self.invoke("call", "find", code=4)
+                    self.assertEqual(self.methods(), ["initialize", "notifications/initialized", "tools/call"])
+
+    def test_sse_final_frame_must_be_a_matching_response(self):
+        for fields, code in (('"id":2', 0), ('"id":3', 1), ('"id":2,"method":"notice"', 1)):
+            body = ('data: {"jsonrpc":"2.0",' + fields + ',"result":{}}').encode()
+            self.server.errors["tools/call"] = [(200, body, {}, True)]
+            self.invoke("call", "find", code=code)
 
     def test_stdio_shared_policy(self):
         def rpc(index, name, arguments):

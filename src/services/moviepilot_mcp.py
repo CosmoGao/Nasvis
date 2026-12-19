@@ -10,7 +10,7 @@ from nasvis_common.config import ConfigSpec, load_config
 from nasvis_common.errors import Exit, Failure, remote_failure
 from nasvis_common.guards import Operation, authorize, reject_secrets
 from nasvis_common.http_client import HttpClient
-from nasvis_common.mcp_client import McpClient
+from nasvis_common.mcp_client import McpClient, mcp_object
 from nasvis_common.redact import MASK, Redactor
 
 SKILL = "moviepilot-mcp"
@@ -322,8 +322,8 @@ def tool_values(result):
     for block in result.get("content", []):
         if block.get("type") == "text":
             try:
-                values.append(json.loads(block["text"]))
-            except ValueError:
+                values.append(json.loads(block["text"], object_pairs_hook=mcp_object))
+            except json.JSONDecodeError:
                 values.append(block["text"])
     return values
 
@@ -389,13 +389,12 @@ def require_listing(values, file):
             raise Failure(Exit.SAFETY, "无法核实完整的存储列表")
         data = value.get("data")
         collection = value.get("collection", {})
-        if (
-            not isinstance(data, list)
-            or len(data) != 1
-            or not isinstance(collection, dict)
-            or any(collection.get(key, 1) != 1 for key in ("total_count", "result_count"))
-        ):
+        if not isinstance(data, list) or len(data) != 1 or not isinstance(collection, dict):
             raise Failure(Exit.SAFETY, "无法定位唯一文件，已停止删除")
+        for counts in (value, collection):
+            for key in ("total_count", "result_count"):
+                if key in counts and (type(counts[key]) is not int or counts[key] != 1):
+                    raise Failure(Exit.SAFETY, "存储列表计数不明确，已停止删除")
         require_file(file, data[0])
 
 

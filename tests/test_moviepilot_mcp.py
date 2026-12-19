@@ -134,17 +134,20 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(server.secret.encode())
             return
-        if "rpc_error" in result:
-            packet["error"] = result["rpc_error"]
+        if isinstance(result, bytes):
+            # 原样拼入响应字段，避免 Mock 先把重复键合并。
+            body = json.dumps(packet)[:-1] + "," + result.decode() + "}"
         else:
-            packet["result"] = result
+            fields = {"error": result["rpc_error"]} if "rpc_error" in result else {"result": result}
+            body = json.dumps({**packet, **fields})
         self.send_response(200)
         if kind == "initialize":
             self.send_header("Mcp-Session-Id", server.session)
         self.send_header("Content-Type", "text/event-stream" if server.sse else "application/json")
         self.end_headers()
-        body = json.dumps(packet)
-        self.wfile.write(("data: " + body + "\n\n" if server.sse else body).encode())
+        if server.sse:
+            body = "data: " + body + ("" if server.sse == "eof" else "\n\n")
+        self.wfile.write(body.encode())
 
     do_POST = do_DELETE = handle_rpc
 
@@ -496,7 +499,7 @@ class MoviePilotTests(unittest.TestCase):
         self.invoke([*api_args(request), "--confirm", plan["target"]], 4)
         self.assertFalse(self.server.requests)
 
-    def test_storage_delete_requires_unique_verified_file(self):
+    def deletion_case(self):
         item = {"storage": "demo", "type": "file", "path": "/demo/example", "fileid": "f1", "drive_id": "d1"}
         request = api("storage.delete", body=item)
         lookup = api(
@@ -506,6 +509,11 @@ class MoviePilotTests(unittest.TestCase):
         )
         target = self.invoke(["--dry-run", *api_args(request)])["target"]
         self.assertFalse(self.server.requests)
+        return request, lookup, target
+
+    def test_storage_delete_requires_unique_verified_file(self):
+        request, lookup, target = self.deletion_case()
+        item = request["arguments"]["body"]
         self.invoke(api_args(request), 4)
         self.assertFalse(self.server.requests)
         for entry in (api_args, call_args):
@@ -536,6 +544,62 @@ class MoviePilotTests(unittest.TestCase):
                 self.server.responses = [message({"success": True, "data": [item]}), outcome]
                 self.invoke([*entry(request), "--confirm", target], code)
                 self.assertEqual(self.calls(), [lookup, request])
+
+    def test_duplicate_preflight_fields_never_write(self):
+        request, lookup, target = self.deletion_case()
+        listing = {"success": True, "data": [request["arguments"]["body"]]}
+        delete_args = [*api_args(request), "--confirm", target]
+        preview = transfer(True)
+        for args, expected, data, good, bad in (
+            (delete_args, lookup, listing, '"fileid": "f1"', '"fileid": "f2"'),
+            (call_args(transfer(False)), preview, preview_data(), '"source": "/demo.mkv"', '"source": "/other.mkv"'),
+        ):
+            for pair in (bad + "," + good, good + "," + bad):
+                raw = json.dumps(data).replace(good, pair)
+                self.assertIn(pair, raw)
+                for response in (
+                    {"content": [{"type": "text", "text": raw}]},
+                    ('"result":{"structuredContent":' + raw + "}").encode(),
+                ):
+                    for sse in (False, True, "eof"):
+                        with self.subTest(pair=pair, structured=isinstance(response, bytes), sse=sse):
+                            self.server.sse = sse
+                            self.server.responses = [response]
+                            self.invoke(args, 4)
+                            self.assertEqual(self.calls(), [expected])
+            for sse in (False, True, "eof"):
+                with self.subTest(outer=good, sse=sse):
+                    self.server.sse = sse
+                    self.server.responses = [b'"result":{},"result":' + json.dumps(message(data)).encode()]
+                    self.invoke(args, 4)
+                    self.assertEqual(self.calls(), [expected])
+
+    def test_listing_counts_require_integer_one(self):
+        request, lookup, target = self.deletion_case()
+        args = [*call_args(request), "--confirm", target]
+        listing = {"success": True, "data": [request["arguments"]["body"]]}
+        counts = {"total_count": 1, "result_count": 1}
+        for sse in (False, True, "eof"):
+            self.server.sse = sse
+            for key in ("total_count", "result_count"):
+                for value in (True, 1.0, "1", None, 0, 2):
+                    with self.subTest(key=key, value=value, sse=sse):
+                        self.server.responses = [message({**listing, "collection": {key: value}})]
+                        self.invoke(args, 4)
+                        self.assertEqual(self.calls(), [lookup])
+                self.server.responses = [message({**listing, "collection": counts, key: True})]
+                self.invoke(args, 4)
+                self.assertEqual(self.calls(), [lookup])
+            self.server.responses = [{"structuredContent": {**listing, "collection": counts}}]
+            self.invoke(args)
+            self.assertEqual(self.calls(), [lookup, request])
+
+    def test_duplicate_keys_do_not_fall_back_to_log_text(self):
+        for text, code in (('{"data":[{"id":1,"id":1}]}', 4), ("[INFO] demo", 0)):
+            self.server.responses = [{"content": [{"type": "text", "text": text}]}]
+            result = self.invoke(["logs"], code)
+            if not code:
+                self.assertEqual(result["content"][0]["text"], text)
 
     def test_forbidden_arguments_and_schema_bypass(self):
         bad = [
