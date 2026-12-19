@@ -4,7 +4,7 @@
 
 Nasvis (NAS + Jarvis) helps AI agents operate personal servers, NAS devices, media libraries and cloud drives. Agents locate an asset, check live evidence through the service, assess the risk of a change and verify the outcome.
 
-**Start with `nasvis-ops`.** This standalone documentation skill includes a [safety checklist](skills/nasvis-ops/references/safety-gates.md) and [worked examples](skills/nasvis-ops/references/workflow-playbooks.md) in Simplified Chinese. Reading or manually installing it requires no credentials or Python. The shared CLI framework is in the repository. The six service adapters below are planned. Check the actual directories under `skills/` in your copy.
+**Start with `nasvis-ops`.** This standalone documentation skill includes a [safety checklist](skills/nasvis-ops/references/safety-gates.md) and [worked examples](skills/nasvis-ops/references/workflow-playbooks.md) in Simplified Chinese. Reading or manually installing it requires no credentials or Python. [v0.1.0](CHANGELOG.md) also includes six independent service skills, each with a self-contained Python CLI.
 
 ## Try a read-only request
 
@@ -14,22 +14,31 @@ The agent should consult Rollbook or confirm an alternative source of truth. If 
 
 ## Install
 
-- **Directory** — Copy the complete `skills/nasvis-ops/` directory. Keep `references/` alongside the entry at `<skills root>/nasvis-ops/SKILL.md`.
-- **Single ZIP** — Upload `nasvis-ops-v0.1.0.zip` where supported or extract it and copy the enclosed `nasvis-ops/`.
+- **Directory** — Copy the complete `skills/<name>/` directory, including `SKILL.md`, `references/` and any `scripts/`.
+- **Single ZIP** — Upload `nasvis-ops-v0.1.0.zip` where supported or extract it and copy the enclosed `nasvis-ops/`. Each service archive listed below also has one entry at `<name>/SKILL.md`.
 - **Suite** — Extract `nasvis-suite-v0.1.0.zip` in full for local batch installation. Run the installer from its root. Do not upload the suite as a single skill.
 
-Use your administrator's configured locations and allowlists where applicable. Check that the client discovers the skill and both references.
+Get the matching `SHA256SUMS` from a trusted source before importing. With all eight ZIPs in the same directory as the manifest, run `sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`. For a single download, compare the matching line with the output of PowerShell's `Get-FileHash -Algorithm SHA256 .\nasvis-ops-v0.1.0.zip`.
+
+Use your administrator's configured locations and allowlists where applicable. The table describes installation formats. Verify discovery, references, service scripts and permissions in your client.
 
 | Agent | Single import or directory target | Local installer preset |
 |---|---|---|
-| Multica | Use the CLI subcommand `skill import --url https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops` or `skill import --file nasvis-ops-v0.1.0.zip`. Bind the imported skill to the intended agent as needed | Import one skill at a time into the workspace |
+| Multica | Import one directory URL or local ZIP as shown below. Bind the skill to an agent as needed | Import one skill at a time into the workspace |
 | WorkBuddy | Upload one ZIP from the Skills page or copy to `~/.workbuddy/skills/` | `--agent workbuddy` |
 | Claude Code | `~/.claude/skills/` or project `.claude/skills/` | `--agent claude` |
 | Codex | `~/.agents/skills/` or project `.agents/skills/` | `--agent codex` |
 | Cursor | `~/.cursor/skills/` or project `.cursor/skills/` | `--agent cursor` |
 | OpenClaw | Extract the single ZIP and copy the directory into workspace `skills/` or shared `~/.openclaw/skills/` | `--agent openclaw` |
 
-Both installers use the bundled `installers/install.py` and Python 3.9+ with only the standard library. Run any one example from the repository or extracted suite. Choose a user preset or pass a skills root with `--dest`. The batch option installs only skills present in your copy.
+Choose one Multica command below. Both write to the current workspace. The URL tracks the main branch. Use a verified ZIP to pin a version. Substitute the directory or filename for a service skill.
+
+```sh
+multica skill import --url https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops
+multica skill import --file nasvis-ops-v0.1.0.zip
+```
+
+Both local installers use the bundled `installers/install.py` and Python 3.9+ with only the standard library. Run any one example from the repository or extracted suite. Choose a user preset or pass a skills root with `--dest`. The batch option installs all seven skills in the suite.
 
 ```sh
 sh installers/install.sh --agent codex --skill nasvis-ops
@@ -43,18 +52,18 @@ sh installers/install.sh --dest "./demo project/.claude/skills" --all
 
 The installer creates missing destination directories and skips identical copies. It stops on missing sources, file conflicts, local edits or symbolic links. Review differences and back up the old copy outside the skills directory before upgrading. Installation is offline and leaves credentials and shell startup files alone.
 
-## Planned adapters and prerequisites
+## Service packages and prerequisites
 
-Once an adapter is available, read its `SKILL.md` and check `version` and `doctor` before use. Service CLIs target the Python 3.9+ standard library.
+Follow the links to each `SKILL.md`. Service CLIs require only the Python 3.9+ standard library. From the selected skill directory, check `version` and `doctor`, for example `python3 scripts/pve_cli.py version`. With no configuration, `doctor` exits with code 2 and suggests a fix. Once configured, it may contact the service. MoviePilot requires `doctor --remote` for remote checks.
 
-| Planned skill | Required service and interface |
-|---|---|
-| `moviepilot-mcp` | MoviePilot v3 with MCP enabled and an API key |
-| `qnap-mcp` | QNAP NAS with an MCP service and API key |
-| `pve` | Proxmox VE REST API and a scoped API token |
-| `portainer` | Portainer 2.x REST API, an accessible endpoint and API key |
-| `rollbook` | Separately deployed [Rollbook](https://github.com/CosmoGao/rollbook), preferably v0.15.0+, initially with read access |
-| `115deck` | Separately deployed [115Deck](https://github.com/CosmoGao/115deck) v0.3.0+ with MCP and a scoped key. No administrator session fallback |
+| Skill | Single ZIP | Required service and interface |
+|---|---|---|
+| [moviepilot-mcp](skills/moviepilot-mcp/SKILL.md) | `nasvis-moviepilot-mcp-v0.1.0.zip` | MoviePilot v3 with MCP enabled and an API key |
+| [qnap-mcp](skills/qnap-mcp/SKILL.md) | `nasvis-qnap-mcp-v0.1.0.zip` | QNAP NAS with an MCP service and API key |
+| [pve](skills/pve/SKILL.md) | `nasvis-pve-v0.1.0.zip` | Proxmox VE REST API and a scoped API token |
+| [portainer](skills/portainer/SKILL.md) | `nasvis-portainer-v0.1.0.zip` | Portainer 2.x REST API, an accessible endpoint and API key |
+| [rollbook](skills/rollbook/SKILL.md) | `nasvis-rollbook-v0.1.0.zip` | Separately deployed [Rollbook](https://github.com/CosmoGao/rollbook) v0.15.0+, initially with read access |
+| [115deck](skills/115deck/SKILL.md) | `nasvis-115deck-v0.1.0.zip` | Separately deployed [115Deck](https://github.com/CosmoGao/115deck) v0.3.0+ with MCP and a scoped key. No administrator session fallback |
 
 Desktop agents may miss shell variables. Use the [default](examples/env.example) or [profile](examples/profiles.env.example) template in a protected local copy. Credentials come from the process environment first, then explicit `--env-file`, profile file, service file and global `env`. Unix defaults to `~/.config/nasvis/` with user-owned files of mode `0600`. Windows prefers `%APPDATA%\nasvis` with restricted ACLs. Missing configuration for an explicit `--profile` exits with code 2 without falling back to the default site. Keep secrets out of arguments, chats, projects and skills.
 
@@ -71,5 +80,8 @@ python3 tools/build_skills.py --check
 python3 tools/validate.py
 python3 -m unittest discover -s tests
 python3 tools/package_release.py --skill nasvis-ops --output dist/one
-python3 tools/package_release.py --output dist/all
+python3 tools/package_release.py --tag v0.1.0 --output dist/all
+(cd dist/all && sha256sum -c SHA256SUMS)
 ```
+
+`--tag` compares version strings without modifying Git. The tests run the extracted CLIs, check import formats and install the suite in a temporary directory. They leave live workspaces untouched. Pull requests run checks only. After an authorized stable tag is created, the release workflow repeats the three-platform checks, verifies the version, tag target and checksums, then publishes eight ZIPs and the manifest.

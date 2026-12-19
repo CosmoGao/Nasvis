@@ -17,6 +17,7 @@ LIMIT = 1024 * 1024
 SUITE_FILES = (
     "README.md",
     "README.en.md",
+    "CHANGELOG.md",
     "LICENSE",
     "NOTICE",
     "installers/install.sh",
@@ -172,8 +173,8 @@ def skill_files(directory, script, scanned):
         data = scanned[path]
         size = len(data)
         total += size
-        if size >= LIMIT or total >= 8 * LIMIT:
-            raise ValueError("超出 Skill 体积上限")
+        if size >= LIMIT or total >= 8 * LIMIT or len(paths) >= 512:
+            raise ValueError("超出 Skill 体积或文件数量上限")
         if b"\0" in data:
             raise ValueError("禁止二进制文件")
         text = data.decode("utf-8")
@@ -200,7 +201,7 @@ def repository_files(root):
     ]
 
 
-def smoke(script, content):
+def smoke(script, content, version):
     with tempfile.TemporaryDirectory() as tmp:
         target = Path(tmp) / script.name
         target.write_bytes(content)
@@ -219,8 +220,11 @@ def smoke(script, content):
             if proc.returncode != expected:
                 raise ValueError("独立运行退出码错误")
             result = json.loads(proc.stdout)
-            if command == "version" and result.get("contract") != "nasvis-cli/v1":
-                raise ValueError("CLI 契约错误")
+            if command == "version":
+                if result.get("contract") != "nasvis-cli/v1":
+                    raise ValueError("CLI 契约错误")
+                if result.get("version") != version:
+                    raise ValueError("CLI 与 Skill 版本不一致")
             if command == "doctor" and not (result.get("checks") and result.get("remediation")):
                 raise ValueError("缺配置时诊断不完整")
 
@@ -259,7 +263,7 @@ def validated_release(root):
         script = services[name][1] if name in services else None
         skills[name] = skill_files(directory, script, scanned)
         if script:
-            smoke(script, scanned[script])
+            smoke(script, scanned[script], skills[name][1])
     return skills, scanned
 
 
