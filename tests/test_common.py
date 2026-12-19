@@ -67,7 +67,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(key, value)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8" if sse else "application/json")
         self.end_headers()
-        if data is not None:
+        if isinstance(data, bytes):
+            self.wfile.write(data)
+        elif data is not None:
             text = json.dumps(data)
             if sse:
                 text = (
@@ -408,6 +410,37 @@ class ContractTest(unittest.TestCase):
         with patch.object(MockService, "inspect", side_effect=KeyboardInterrupt()):
             self.invoke("info", code=130)
 
+    def test_cookie_header_boundaries_and_nested_json(self):
+        redactor = Redactor()
+        redactor.register(self.secret)
+        composite = "DEMO_PART+cookie=DEMO_VALUE"
+        redactor.register(composite)
+        self.assertEqual(redactor.text(composite), MASK)
+        line = "Cookie: first=DEMO_FIRST; sid=DEMO_SECOND"
+        for header in (
+            line,
+            'cOoKiE \t:\tfirst="DEMO_FIRST";sid=DEMO_SECOND',
+            "SET-COOKIE: first=DEMO_FIRST; sid=DEMO_SECOND; Path=/",
+            "Cookie=first=DEMO_FIRST; sid=DEMO_SECOND",
+        ):
+            for newline in ("\n", "\r\n", "\r"):
+                with self.subTest(header=header, newline=newline):
+                    log = "INFO " + header + newline + "next event"
+                    self.assertEqual(redactor.text(log), "INFO " + MASK + newline + "next event")
+        payload = {"headers": {"Cookie": line}, "events": [line, "ready", self.secret]}
+        nested = redactor.clean({"content": [{"text": json.dumps(payload)}]})
+        self.assertEqual(
+            json.loads(nested["content"][0]["text"]),
+            {"headers": {"Cookie": MASK}, "events": [MASK, "ready", MASK]},
+        )
+
+    def test_cookie_header_in_diagnostics(self):
+        message = "failed Cookie: first=DEMO_FIRST; sid=DEMO_SECOND\nnext event"
+        with patch.object(MockService, "inspect", side_effect=Failure(Exit.SERVICE, message)):
+            self.invoke("info", code=1)
+        self.assertFalse(self.out)
+        self.assertEqual(self.err, "failed " + MASK + "\nnext event\n")
+
     def test_service_key_fields_blocked_and_redacted(self):
         for field in ("ROLLBOOK_KEY", "QNAP_MCP_KEY", "MOVIEPILOT_MCP_KEY", "sample-backup-key"):
             with self.subTest(field=field):
@@ -477,6 +510,27 @@ class ContractTest(unittest.TestCase):
             self.invoke("call", "find")
             if session:
                 self.assertNotIn(session, self.out)
+
+    def test_mcp_duplicate_fields_in_json_and_sse(self):
+        for fields in (
+            '"id":0,"id":2,"result":{}',
+            '"id":2,"result":{},"result":{}',
+            r'"id":2,"result":{"structuredContent":{"items":[{"id":0,"i\u0064":1}]}}',
+        ):
+            packet = ('{"jsonrpc":"2.0",' + fields + "}").encode()
+            for framing in (None, b"\n\n", b""):
+                with self.subTest(fields=fields, framing=framing):
+                    self.server.calls.clear()
+                    body = packet if framing is None else b"data: " + packet + framing
+                    self.server.errors["tools/call"] = [(200, body, {}, framing is not None)]
+                    self.invoke("call", "find", code=4)
+                    self.assertEqual(self.methods(), ["initialize", "notifications/initialized", "tools/call"])
+
+    def test_sse_final_frame_must_be_a_matching_response(self):
+        for fields, code in (('"id":2', 0), ('"id":3', 1), ('"id":2,"method":"notice"', 1)):
+            body = ('data: {"jsonrpc":"2.0",' + fields + ',"result":{}}').encode()
+            self.server.errors["tools/call"] = [(200, body, {}, True)]
+            self.invoke("call", "find", code=code)
 
     def test_stdio_shared_policy(self):
         def rpc(index, name, arguments):

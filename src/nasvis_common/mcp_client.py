@@ -1,24 +1,34 @@
 """Streamable HTTP 会话和 JSON-RPC 帧。"""
 
 import json
+from itertools import chain
 
 from nasvis_common.errors import Exit, Failure, remote_failure
 from nasvis_common.http_client import decode_json
 
 
+def mcp_object(pairs):
+    """每层对象都在同名字段覆盖前停止，不回显上游字段或值。"""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Failure(Exit.SAFETY, "MCP 响应含重复字段，已停止，请核实上游结果")
+        result[key] = value
+    return result
+
+
 def sse_result(response, request_id):
     data = []
-    for raw in response:
+    # 流末可能没有空行，最后一个事件也须核对响应身份。
+    for raw in chain(response, (b"\n",)):
         line = raw.decode("utf-8").rstrip("\r\n")
         if line.startswith("data:") and line[5:].strip():
             data.append(line[5:].lstrip(" "))
         elif not line and data:
-            message = json.loads("\n".join(data))
-            if message.get("id") == request_id and "method" not in message:
+            message = json.loads("\n".join(data), object_pairs_hook=mcp_object)
+            if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
                 return message
             data.clear()
-    if data:
-        return json.loads("\n".join(data))
     raise Failure(Exit.SERVICE, "未收到对应的 SSE 响应")
 
 
@@ -55,7 +65,7 @@ class McpClient:
                 return None
             if response.headers.get_content_type() == "text/event-stream":
                 return sse_result(response, message["id"])
-            return decode_json(response)
+            return decode_json(response, object_pairs_hook=mcp_object)
 
         response = self.http.request(
             "POST",

@@ -30,9 +30,9 @@ def retry_delay(header, attempt):
     return random.uniform(0, min(20, 1.5 * 2**attempt))
 
 
-def decode_json(response):
+def decode_json(response, *, object_pairs_hook=None):
     content = response.read()
-    return json.loads(content) if content else None
+    return json.loads(content, object_pairs_hook=object_pairs_hook) if content else None
 
 
 class HttpClient:

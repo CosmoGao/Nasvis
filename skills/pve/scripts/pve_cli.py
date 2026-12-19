@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AUTO-GENERATED — DO NOT EDIT DIRECTLY
-# Source SHA-256: 2425fe710245bf1d328408b6e3fc12659d89b582524f488735669cc0f10164c1
+# Source SHA-256: 0986afe1f451f5372c2b53b106bfa5091bb291c2908b6a36cec0e2d76845b0e1
 from __future__ import annotations
 
 # ---- errors.py ----
@@ -55,6 +55,8 @@ SENSITIVE = re.compile(
     r"(?i)(?:(?:^|[-_])key$|api[-_]?key|private[-_]?key|access[-_]?key|password|passwd|pwd|"
     r"authorization|credential|secret|token|cookie|session[-_]?id|^env(?:ironment)?$)"
 )
+# 分号分隔同一头里的多对值。先遮蔽到行尾，避免通用规则只匹配第一段。
+COOKIE_HEADER = re.compile(r"""(?i)(?<![\w-])[\w-]*cookie["']?[ \t]*[:=][^\r\n]*""")
 AUTH_VALUE = re.compile(
     r"""(?ix)
     \b(?:bearer|basic)\s+[^\s"',}]+ | \bpveapitoken\s*=\s*[^\s"',}]+ |
@@ -77,6 +79,7 @@ class Redactor:
     def text(self, value):
         for secret in sorted(self.values, key=len, reverse=True):
             value = value.replace(secret, MASK)
+        value = COOKIE_HEADER.sub(MASK, value)
         return AUTH_VALUE.sub(MASK, value)
 
     def clean(self, value):
@@ -358,9 +361,9 @@ def retry_delay(header, attempt):
     return random.uniform(0, min(20, 1.5 * 2**attempt))
 
 
-def decode_json(response):
+def decode_json(response, *, object_pairs_hook=None):
     content = response.read()
-    return json.loads(content) if content else None
+    return json.loads(content, object_pairs_hook=object_pairs_hook) if content else None
 
 
 class HttpClient:
@@ -505,22 +508,32 @@ def authorize(name, operation, arguments, options, bridge=False):
 """Streamable HTTP 会话和 JSON-RPC 帧。"""
 
 import json
+from itertools import chain
 
+
+
+def mcp_object(pairs):
+    """每层对象都在同名字段覆盖前停止，不回显上游字段或值。"""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise Failure(Exit.SAFETY, "MCP 响应含重复字段，已停止，请核实上游结果")
+        result[key] = value
+    return result
 
 
 def sse_result(response, request_id):
     data = []
-    for raw in response:
+    # 流末可能没有空行，最后一个事件也须核对响应身份。
+    for raw in chain(response, (b"\n",)):
         line = raw.decode("utf-8").rstrip("\r\n")
         if line.startswith("data:") and line[5:].strip():
             data.append(line[5:].lstrip(" "))
         elif not line and data:
-            message = json.loads("\n".join(data))
-            if message.get("id") == request_id and "method" not in message:
+            message = json.loads("\n".join(data), object_pairs_hook=mcp_object)
+            if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
                 return message
             data.clear()
-    if data:
-        return json.loads("\n".join(data))
     raise Failure(Exit.SERVICE, "未收到对应的 SSE 响应")
 
 
@@ -557,7 +570,7 @@ class McpClient:
                 return None
             if response.headers.get_content_type() == "text/event-stream":
                 return sse_result(response, message["id"])
-            return decode_json(response)
+            return decode_json(response, object_pairs_hook=mcp_object)
 
         response = self.http.request(
             "POST",
