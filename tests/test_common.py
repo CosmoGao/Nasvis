@@ -410,6 +410,37 @@ class ContractTest(unittest.TestCase):
         with patch.object(MockService, "inspect", side_effect=KeyboardInterrupt()):
             self.invoke("info", code=130)
 
+    def test_cookie_header_boundaries_and_nested_json(self):
+        redactor = Redactor()
+        redactor.register(self.secret)
+        composite = "DEMO_PART+cookie=DEMO_VALUE"
+        redactor.register(composite)
+        self.assertEqual(redactor.text(composite), MASK)
+        line = "Cookie: first=DEMO_FIRST; sid=DEMO_SECOND"
+        for header in (
+            line,
+            'cOoKiE \t:\tfirst="DEMO_FIRST";sid=DEMO_SECOND',
+            "SET-COOKIE: first=DEMO_FIRST; sid=DEMO_SECOND; Path=/",
+            "Cookie=first=DEMO_FIRST; sid=DEMO_SECOND",
+        ):
+            for newline in ("\n", "\r\n", "\r"):
+                with self.subTest(header=header, newline=newline):
+                    log = "INFO " + header + newline + "next event"
+                    self.assertEqual(redactor.text(log), "INFO " + MASK + newline + "next event")
+        payload = {"headers": {"Cookie": line}, "events": [line, "ready", self.secret]}
+        nested = redactor.clean({"content": [{"text": json.dumps(payload)}]})
+        self.assertEqual(
+            json.loads(nested["content"][0]["text"]),
+            {"headers": {"Cookie": MASK}, "events": [MASK, "ready", MASK]},
+        )
+
+    def test_cookie_header_in_diagnostics(self):
+        message = "failed Cookie: first=DEMO_FIRST; sid=DEMO_SECOND\nnext event"
+        with patch.object(MockService, "inspect", side_effect=Failure(Exit.SERVICE, message)):
+            self.invoke("info", code=1)
+        self.assertFalse(self.out)
+        self.assertEqual(self.err, "failed " + MASK + "\nnext event\n")
+
     def test_service_key_fields_blocked_and_redacted(self):
         for field in ("ROLLBOOK_KEY", "QNAP_MCP_KEY", "MOVIEPILOT_MCP_KEY", "sample-backup-key"):
             with self.subTest(field=field):

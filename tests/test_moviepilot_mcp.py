@@ -198,17 +198,18 @@ class MoviePilotTests(unittest.TestCase):
             contextlib.redirect_stderr(err),
         ):
             code = MoviePilot().main(["--compact", *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
         for value in (self.server.secret, self.server.session):
-            self.assertFalse(value in out.getvalue() + err.getvalue())
-        self.assertEqual(code, expected, err.getvalue())
+            self.assertFalse(value in self.out + self.err)
+        self.assertEqual(code, expected, self.err)
         if "stdio" in args:
-            return [json.loads(line) for line in out.getvalue().splitlines()]
+            return [json.loads(line) for line in self.out.splitlines()]
         if expected and "doctor" not in args:
-            self.assertFalse(out.getvalue())
-            self.assertTrue(err.getvalue())
+            self.assertFalse(self.out)
+            self.assertTrue(self.err)
             return
-        self.assertEqual(len(out.getvalue().splitlines()), 1)
-        return json.loads(out.getvalue())
+        self.assertEqual(len(self.out.splitlines()), 1)
+        return json.loads(self.out)
 
     def bridge(self, *calls, flags=()):
         lines = [
@@ -744,6 +745,26 @@ class MoviePilotTests(unittest.TestCase):
         preview = self.bridge(transfer(False), flags=["--dry-run"])[0]
         self.assertIn("L1", preview["result"]["content"][0]["text"])
         self.assertFalse(self.server.requests)
+
+    def test_cookie_in_logs_raw_and_bridge(self):
+        line = "Cookie: first=DEMO_FIRST; sid=DEMO_SECOND\nnext event"
+        for response in (message({"line": line}), {"content": [{"type": "text", "text": line}]}):
+            for entry in ("logs", "raw", "stdio"):
+                with self.subTest(entry=entry, response=response):
+                    self.server.responses = [response]
+                    if entry == "stdio":
+                        result = self.bridge(tool("read_log", logfile="moviepilot.log"))[0]["result"]
+                    elif entry == "raw":
+                        result = self.invoke(["logs", "--raw"])["result"]
+                    else:
+                        result = self.invoke(["logs"])
+                    self.assertEqual([call["name"] for call in self.calls()], ["read_log"])
+                    text = result["content"][0]["text"]
+                    for stream in (self.out, self.err, text):
+                        self.assertNotIn("DEMO_FIRST", stream)
+                        self.assertNotIn("DEMO_SECOND", stream)
+                    self.assertIn("[REDACTED]", text)
+                    self.assertIn("next event", text)
 
     def test_personal_key_next_to_chinese_is_redacted(self):
         secret = uuid.uuid4().hex

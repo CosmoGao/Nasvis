@@ -237,6 +237,23 @@ class PveTest(unittest.TestCase):
         self.invoke("nodes", code=3)
         self.check_calls(("GET", VM + "/config"), ("GET", TASK + "/log"), ("GET", "/nodes"))
 
+    def test_cookie_in_task_log_raw_and_api(self):
+        line = "Cookie: first=DEMO_FIRST; sid=DEMO_SECOND"
+        for args in (
+            ("task-log", "demo", JOB),
+            ("task-log", "demo", JOB, "--raw"),
+            ("api", "GET", NODE + "/tasks/" + JOB + "/log"),
+        ):
+            with self.subTest(args=args):
+                self.reply([{"t": line}, {"t": "next event"}])
+                result = self.invoke(*args)
+                self.check_calls(("GET", TASK + "/log"))
+                for stream in (self.out, self.err):
+                    self.assertNotIn("DEMO_FIRST", stream)
+                    self.assertNotIn("DEMO_SECOND", stream)
+                rows = result["data"] if "--raw" in args else result
+                self.assertEqual(rows, [{"t": MASK}, {"t": "next event"}])
+
     def test_l1_preview_and_execution(self):
         for name, action in [("vm-start", "start"), ("vm-shutdown", "shutdown"), ("vm-reboot", "reboot")]:
             path = CT + "/status/" + action

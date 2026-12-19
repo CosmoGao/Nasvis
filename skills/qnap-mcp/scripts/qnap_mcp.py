@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # AUTO-GENERATED — DO NOT EDIT DIRECTLY
-# Source SHA-256: 17605e89b2d0e3c8e6361b6a8da8cdccfa9228b315e025e5841542637342670a
+# Source SHA-256: 662e8b0f227ac0fbdde5f8dfa75aae7a417fe58e03d3a368029651aeeeabe619
 from __future__ import annotations
 
 # ---- errors.py ----
@@ -55,6 +55,8 @@ SENSITIVE = re.compile(
     r"(?i)(?:(?:^|[-_])key$|api[-_]?key|private[-_]?key|access[-_]?key|password|passwd|pwd|"
     r"authorization|credential|secret|token|cookie|session[-_]?id|^env(?:ironment)?$)"
 )
+# 分号分隔同一头里的多对值。先遮蔽到行尾，避免通用规则只匹配第一段。
+COOKIE_HEADER = re.compile(r"""(?i)(?<![\w-])[\w-]*cookie["']?[ \t]*[:=][^\r\n]*""")
 AUTH_VALUE = re.compile(
     r"""(?ix)
     \b(?:bearer|basic)\s+[^\s"',}]+ | \bpveapitoken\s*=\s*[^\s"',}]+ |
@@ -77,6 +79,7 @@ class Redactor:
     def text(self, value):
         for secret in sorted(self.values, key=len, reverse=True):
             value = value.replace(secret, MASK)
+        value = COOKIE_HEADER.sub(MASK, value)
         return AUTH_VALUE.sub(MASK, value)
 
     def clean(self, value):
