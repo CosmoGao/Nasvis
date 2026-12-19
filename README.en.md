@@ -50,7 +50,9 @@ sh installers/install.sh --dest "./demo project/.claude/skills" --all
 .\installers\install.ps1 -Dest ".\demo project\.claude\skills" -All
 ```
 
-The installer creates missing destination directories and skips identical copies. It stops on missing sources, file conflicts, local edits or symbolic links. Review differences and back up the old copy outside the skills directory before upgrading. Installation is offline and leaves credentials and shell startup files alone.
+The installer checks all selected skills and destination conflicts before writing. `--all` requires the governance directory and all six service directories. `--skill` checks only the selected skill. Each skill needs `SKILL.md`. Governance also needs both references, and each service needs its own script and reference. If a required file is missing, empty or contains only whitespace, the installer identifies it, exits with a nonzero status and leaves the destination unchanged.
+
+After these checks pass, the installer creates missing destination directories and skips identical copies. File conflicts, local edits, symbolic links and reparse points cause the checks to fail. Review differences and back up the old copy outside the skills directory before upgrading. Installation is offline and leaves credentials and shell startup files alone.
 
 ## Service packages and prerequisites
 

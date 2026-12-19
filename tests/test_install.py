@@ -11,11 +11,12 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PYTHON = os.environ.get("NASVIS_TEST_PYTHON", sys.executable)
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
 def snapshot(root):
-    return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    return {p.relative_to(root): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
 
 
 class InstallTest(unittest.TestCase):
@@ -65,7 +66,7 @@ class InstallTest(unittest.TestCase):
                     linked.add(path)
         self.assertEqual(linked, set((skill / "references").glob("*.md")))
 
-    def check_installer(self, command, prefix):
+    def installer(self, command):
         def run(*options, ok=True):
             # 不继承真实服务配置，也不让桌面环境的缓存落入实际用户目录。
             env = {
@@ -90,16 +91,116 @@ class InstallTest(unittest.TestCase):
             )
             result = subprocess.run(
                 [*command, *options],
-                cwd=self.root,
+                cwd=self.suite,
                 env=env,
                 capture_output=True,
                 timeout=30,
                 check=False,
             )
             self.assertEqual(result.returncode == 0, ok, result.stderr)
+            return result
 
+        return run
+
+    def check_incomplete(self, name, relative=None):
+        run = self.installer([PYTHON, "-I", "-S", "-B", "-X", "utf8", "installers/install.py"])
+        existing = self.root / "existing dir"
+        if not existing.exists():
+            (existing / "empty folder").mkdir(parents=True)
+            (existing / "keep").write_bytes(b"untouched")
+        before = snapshot(existing)
+        unused = self.root / "unused dir"
+        for selection in (("--skill", name), ("--all",)):
+            for dest in (unused, existing):
+                with self.subTest(skill=name, file=relative, selection=selection, dest=dest.name):
+                    result = run("--dest", dest, *selection, ok=False)
+                    self.assertIn(name.encode(), result.stderr.split())
+                    if relative:
+                        self.assertIn(relative.encode(), result.stderr)
+                    self.assertFalse(unused.exists())
+                    self.assertEqual(snapshot(existing), before)
+
+    def test_required_files(self):
+        # 从实际解压内容取文件名，独立检查安装器清单。覆盖六个脚本、八份引用和七个入口。
+        source = self.suite / "skills"
+        for directory in sorted(source.iterdir()):
+            for path in sorted(directory.rglob("*")):
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(directory).as_posix()
+                original = path.read_bytes()
+                for content in (None, b"", " \t\n\u3000".encode()):
+                    with self.subTest(content=content):
+                        if content is None:
+                            path.unlink()
+                        else:
+                            path.write_bytes(content)
+                        self.check_incomplete(directory.name, relative)
+                path.write_bytes(original)
+
+    def test_missing_skill_directory(self):
+        source = self.suite / "skills"
+        for directory in sorted(source.iterdir()):
+            saved = directory.rename(self.root / directory.name)
+            self.check_incomplete(directory.name)
+            saved.rename(directory)
+
+    def test_wrong_service_filenames(self):
+        # 改名后的文件即使不允许分发，也要指出原本缺少的必需路径。
+        source = self.suite / "skills"
+        for name, relative, other in (
+            ("115deck", "scripts/deck115_cli.py", "115deck_cli.py"),
+            ("moviepilot-mcp", "scripts/moviepilot_mcp.py", "moviepilot_cli.py"),
+            ("qnap-mcp", "scripts/qnap_mcp.py", "qnap_cli.py"),
+            ("pve", "references/minimal-role.md", "operations.md"),
+            ("pve", "scripts/pve_cli.py", "pve.py"),
+            ("pve", "scripts/pve_cli.py", "pve_cli.py.bak"),
+            ("pve", "references/minimal-role.md", "minimal-role.md.bak"),
+            ("nasvis-ops", "SKILL.md", ".SKILL.md"),
+        ):
+            with self.subTest(renamed=other):
+                path = source / name / relative
+                saved = path.rename(path.with_name(other))
+                self.check_incomplete(name, relative)
+                saved.rename(path)
+
+    def test_reject_extra_file_with_complete_skill(self):
+        run = self.installer([PYTHON, "-I", "-S", "-B", "-X", "utf8", "installers/install.py"])
+        dest = self.root / "empty dir"
+        extra = self.suite / "skills/pve/scripts/pve_cli.py.bak"
+        extra.write_bytes(b"backup")
+        for selection in (("--skill", "pve"), ("--all",)):
+            result = run("--dest", dest, *selection, ok=False)
+            self.assertIn("非分发文件".encode(), result.stderr)
+            self.assertFalse(dest.exists())
+
+    def check_installer(self, command, prefix):
+        run = self.installer(command)
         agent, dest, skill, all_skills = (prefix + arg for arg in ("agent", "dest", "skill", "all"))
         source = self.suite / "skills"
+        script = source / "pve/scripts/pve_cli.py"
+        saved = script.rename(self.root / script.name)
+        result = run(dest, "./empty dir", all_skills, ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"pve_cli.py", result.stderr)
+        self.assertFalse((self.suite / "empty dir").exists())
+        # 单装不依赖其他服务完整。
+        run(dest, "./one skill", skill, "115deck")
+        self.assertEqual(snapshot(self.suite / "one skill/115deck"), snapshot(source / "115deck"))
+        saved.rename(script)
+
+        full = self.suite / "empty dir"
+        run(dest, "./empty dir", all_skills)
+        self.assertEqual(len(list(full.iterdir())), 7)
+        self.assertEqual(snapshot(full), snapshot(source))
+        for entry in full.glob("*/SKILL.md"):
+            os.utime(entry, (1000000000, 1000000000))
+        result = run(dest, "./empty dir", all_skills)
+        self.assertEqual(len(result.stdout.splitlines()), 7)
+        self.assertEqual(snapshot(full), snapshot(source))
+        for entry in full.glob("*/SKILL.md"):
+            self.assertEqual(entry.stat().st_mtime, 1000000000)
+
         # 排在治理包之前，验证后续检查失败时不会写入已排队的 Skill。
         sample = source / "example"
         sample.mkdir()
@@ -121,9 +222,9 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(entry.stat().st_mtime, 1000000000)
 
         entry.write_bytes(b"local edit")
+        before = snapshot(target)
         run(agent, "codex", all_skills, ok=False)
-        self.assertEqual(entry.read_bytes(), b"local edit")
-        self.assertFalse((target / sample.name).exists())
+        self.assertEqual(snapshot(target), before)
         self.assertEqual(profile.read_bytes(), b"untouched")
         self.assertFalse((self.home / ".config/nasvis").exists())
 
@@ -192,4 +293,4 @@ class InstallTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(location.is_symlink())
             self.assertEqual(snapshot(self.home), {})
-            self.assertEqual(snapshot(dest), {})
+            self.assertEqual(list(dest.iterdir()), [link] if location == link else [])
