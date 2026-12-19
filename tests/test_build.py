@@ -195,8 +195,12 @@ class BuildTest(unittest.TestCase):
         with (self.root / ".gitignore").open("a", encoding="utf-8") as stream:
             stream.write("\nREADME.md\n")
         (self.root / "README.md").write_text("local only", encoding="utf-8")
-        package(self.root, output)
-        with zipfile.ZipFile(output / "nasvis-suite-v0.1.0.zip") as archive:
+        # 不完整的开发目录只允许构建单包，不能再静默跳过套件必需文件。
+        with self.assertRaisesRegex(ValueError, "README.md"):
+            package(self.root, output)
+        self.assertFalse(output.exists())
+        package(self.root, output, "sample-mcp")
+        with zipfile.ZipFile(output / "nasvis-sample-mcp-v0.1.0.zip") as archive:
             self.assertNotIn("README.md", archive.namelist())
 
     def test_archive_uses_scanned_bytes(self):
@@ -205,7 +209,7 @@ class BuildTest(unittest.TestCase):
         self.document.write_text("changed", encoding="utf-8")
         output = self.root / "dist"
         with patch("package_release.validated_release", return_value=snapshot):
-            package(self.root, output)
+            package(self.root, output, "sample-mcp")
         for path in output.glob("*.zip"):
             with zipfile.ZipFile(path) as archive:
                 doc = next(item for item in archive.namelist() if item.endswith("SKILL.md"))
@@ -270,17 +274,11 @@ class BuildTest(unittest.TestCase):
         build(self.root)
         dist = self.root / "dist"
         first, second = dist / "one", dist / "two"
-        package(self.root, first)
-        package(self.root, second)
-        self.assertEqual(
-            sorted(p.name for p in first.iterdir()),
-            [
-                "SHA256SUMS",
-                "nasvis-ops-v0.1.0.zip",
-                "nasvis-sample-mcp-v0.1.0.zip",
-                "nasvis-suite-v0.1.0.zip",
-            ],
-        )
+        for output in (first, second):
+            self.assertEqual(len(package(self.root, output, "sample-mcp")), 1)
+            self.assertEqual(
+                sorted(p.name for p in output.iterdir()), ["SHA256SUMS", "nasvis-sample-mcp-v0.1.0.zip"]
+            )
         sums = (first / "SHA256SUMS").read_bytes()
         self.assertEqual(sums, (second / "SHA256SUMS").read_bytes())
         for line in sums.decode().splitlines():
@@ -294,10 +292,8 @@ class BuildTest(unittest.TestCase):
                     self.assertEqual(member.date_time, (1980, 1, 1, 0, 0, 0))
                     mode = 0o755 if member.filename.endswith(".py") else 0o644
                     self.assertEqual((member.external_attr >> 16) & 0o777, mode)
-        single = dist / "single"
-        self.assertEqual(len(package(self.root, single, "sample-mcp")), 1)
         with tempfile.TemporaryDirectory() as tmp:
-            with zipfile.ZipFile(single / "nasvis-sample-mcp-v0.1.0.zip") as archive:
+            with zipfile.ZipFile(first / "nasvis-sample-mcp-v0.1.0.zip") as archive:
                 self.assertEqual(
                     archive.namelist(), ["sample-mcp/SKILL.md", "sample-mcp/scripts/sample_mcp.py"]
                 )
