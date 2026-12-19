@@ -21,6 +21,7 @@ SUITE_FILES = (
     "NOTICE",
     "installers/install.sh",
     "installers/install.ps1",
+    "installers/install.py",
     "examples/env.example",
     "examples/profiles.env.example",
 )
