@@ -6,9 +6,11 @@ import sys
 from urllib.parse import quote, urlsplit
 
 from nasvis_common.cli_base import Parser, Service, parse_arguments
-from nasvis_common.config import ConfigSpec
+from nasvis_common.config import ConfigSpec, load_config
 from nasvis_common.errors import Exit, Failure, remote_failure
 from nasvis_common.guards import Operation, authorize, reject_secrets
+from nasvis_common.http_client import HttpClient
+from nasvis_common.mcp_client import McpClient
 from nasvis_common.redact import MASK, Redactor
 
 SKILL = "moviepilot-mcp"
@@ -26,7 +28,7 @@ class MoviePilotRedactor(Redactor):
     """日志里也可能出现其他用户的个人 MCP 密钥。"""
 
     def text(self, value):
-        return re.sub(r"\bmpm_[\w.-]+", MASK, super().text(value))
+        return re.sub(r"mpm_[\w.-]+", MASK, super().text(value), flags=re.ASCII)
 
 
 def obj(required=(), **fields):
@@ -313,8 +315,7 @@ def target_and_impact(action, args, impact):
     return "", impact
 
 
-def business_result(result):
-    """HTTP 和 MCP 均成功后，仍需识别文本块内的业务拒绝和不确定回执。"""
+def tool_values(result):
     values = []
     if "structuredContent" in result:
         values.append(result["structuredContent"])
@@ -324,17 +325,46 @@ def business_result(result):
                 values.append(json.loads(block["text"]))
             except ValueError:
                 values.append(block["text"])
+    return values
+
+
+def check_permission(value):
+    if isinstance(value, dict):
+        if value.get("status_code") in (401, 403) or value.get("code") in (401, 403):
+            raise Failure(Exit.PERMISSION, "MoviePilot 拒绝访问，请核对身份和操作权限")
+        value = str(value.get("error", "")) + str(value.get("message", ""))
+    if isinstance(value, str) and re.search(
+        r"permission|forbidden|unauthorized|operation_unavailable|权限|未授权|已禁用(?:写操作|敏感读取)",
+        value,
+        re.IGNORECASE,
+    ):
+        raise Failure(Exit.PERMISSION, "操作不可用，请核对 MCP 权限及服务版本")
+
+
+class MoviePilotHttp(HttpClient):
+    """在公共 MCP 客户端丢弃 isError 详情前识别 MoviePilot 的只读拒绝。"""
+
+    def request(self, *args, **kwargs):
+        packet = super().request(*args, **kwargs)
+        if kwargs.get("rpc") == "tools/call" and isinstance(packet, dict):
+            result = packet.get("result")
+            if isinstance(result, dict) and result.get("isError"):
+                for value in tool_values(result):
+                    check_permission(value)
+        return packet
+
+
+def business_result(result):
+    """HTTP 和 MCP 均成功后，仍需识别文本块内的业务拒绝和不确定回执。"""
+    values = tool_values(result)
     if not values:
         raise Failure(Exit.SERVICE, "缺少工具结果，请只读复核")
     for value in values:
         if not isinstance(value, dict):
             continue
         if value.get("success") is False or value.get("error"):
+            check_permission(value)
             detail = str(value.get("error", "")) + str(value.get("message", ""))
-            if re.search(
-                r"permission|forbidden|unauthorized|operation_unavailable|权限|未授权", detail, re.IGNORECASE
-            ):
-                raise Failure(Exit.PERMISSION, "操作不可用，请核对 MCP 权限及服务版本")
             if "invalid_input" in detail:
                 raise Failure(Exit.CONFIG, "参数不符合服务端 Schema，请查看 describe")
             raise remote_failure(value.get("code", 1), value)
@@ -343,7 +373,54 @@ def business_result(result):
     return values
 
 
-def require_preview(values, source):
+def require_file(expected, actual):
+    if not isinstance(actual, dict) or any(actual.get(k) != v for k, v in expected.items()):
+        raise Failure(Exit.SAFETY, "服务端文件身份与请求不符，已停止")
+
+
+def require_listing(values, file):
+    """按完整文件名查询父目录，任何缺失、重名、截断或非文件结果都不得触发删除。"""
+    for value in values:
+        if (
+            not isinstance(value, dict)
+            or value.get("success") is not True
+            or value.get("tool_result_truncated")
+        ):
+            raise Failure(Exit.SAFETY, "无法核实完整的存储列表")
+        data = value.get("data")
+        collection = value.get("collection", {})
+        if (
+            not isinstance(data, list)
+            or len(data) != 1
+            or not isinstance(collection, dict)
+            or any(collection.get(key, 1) != 1 for key in ("total_count", "result_count"))
+        ):
+            raise Failure(Exit.SAFETY, "无法定位唯一文件，已停止删除")
+        require_file(file, data[0])
+
+
+def check_destination(item, body):
+    target, directory = item.get("target"), item.get("target_dir")
+    if not isinstance(target, str) or (directory is not None and not isinstance(directory, str)):
+        raise Failure(Exit.SAFETY, "无法核实归位目标路径")
+    check_path(target)
+    if directory is not None:
+        check_path(directory)
+        if not target.startswith(directory + "/"):
+            raise Failure(Exit.SAFETY, "预览目标文件与目录不一致")
+    root = body.get("target_path")
+    if root and (
+        not target.startswith(root + "/")
+        or not directory
+        or (directory != root and not directory.startswith(root + "/"))
+    ):
+        raise Failure(Exit.SAFETY, "预览目标超出指定目录或缺少目录信息")
+    if "target_storage" in body and item.get("target_storage") != body["target_storage"]:
+        raise Failure(Exit.SAFETY, "无法核实指定的目标存储")
+
+
+def require_preview(values, body):
+    source = body["fileitem"]
     for value in values:
         if (
             not isinstance(value, dict)
@@ -367,12 +444,26 @@ def require_preview(values, source):
         item = items[0]
         if (
             item.get("source") != source["path"]
-            or item.get("source_storage", source["storage"]) != source["storage"]
-            or item.get("success", True) is not True
+            or item.get("source_storage") != source["storage"]
+            or item.get("success") is not True
             or item.get("error")
+            or item.get("failure_stage")
+            or item.get("overwrite_skipped", False) is not False
             or item.get("state") in ("skipped", "failed", "conflict")
         ):
             raise Failure(Exit.SAFETY, "未获得与源文件匹配的单项成功预览，已停止")
+        if item.get("source_item") is not None or "fileid" in source or "drive_id" in source:
+            require_file(source, item.get("source_item"))
+        for key in ("media_source", "media_id", "season", "type_name", "transfer_type", "scrape"):
+            if key in body and key in item and item[key] != body[key]:
+                raise Failure(Exit.SAFETY, "归位预览与请求参数不一致")
+        if "type_name" in body and item.get("type") is not None:
+            labels = {"电影": "movie", "电视剧": "tv", "音乐": "music"}
+            expected_type = body["type_name"].lower()
+            actual_type = str(item["type"]).lower()
+            if labels.get(expected_type, expected_type) != labels.get(actual_type, actual_type):
+                raise Failure(Exit.SAFETY, "预览媒体类型与请求不一致")
+        check_destination(item, body)
 
 
 def visible_actions(tool, schema):
@@ -463,12 +554,14 @@ class MoviePilot(Service):
 
     def connect(self):
         if not self.http:
-            super().connect()
+            self.config = load_config(self.spec, self.args, self.redactor, self.warn)
             path = urlsplit(self.config.url).path
             for suffix in (self.mcp_path, "/api/v1"):
                 if path.endswith(suffix):
                     self.config.url = self.config.url[: -len(suffix)]
                     break
+            self.http = MoviePilotHttp(self.config, self.headers(), self.warn)
+            self.mcp = McpClient(self.http, self.mcp_path, self.redactor)
             self.mcp.version = PROTOCOL
 
     def ensure_protocol(self):
@@ -711,10 +804,18 @@ class MoviePilot(Service):
 
     def execute(self, name, arguments, operation):
         self.ensure_protocol()
+        if name == API and arguments["operation_id"] == "storage.delete":
+            file = arguments["body"]
+            parent, _, filename = file["path"].rpartition("/")
+            folder = {"type": "dir", "storage": file["storage"], "path": parent or "/"}
+            if "drive_id" in file:
+                folder["drive_id"] = file["drive_id"]
+            lookup = {"operation_id": "storage.list", "body": folder, "query": {"keyword": filename}}
+            require_listing(business_result(self.mcp.call(API, lookup)), file)
         if name == API and arguments["operation_id"] == "transfer.file" and operation.level == "L1":
             preview = {**arguments, "body": {**arguments["body"], "preview": True}}
             result = self.mcp.call(API, preview)
-            require_preview(business_result(result), preview["body"]["fileitem"])
+            require_preview(business_result(result), preview["body"])
         response = super().execute(name, arguments, operation)
         result = response["result"] if self.args.raw else response
         business_result(result)

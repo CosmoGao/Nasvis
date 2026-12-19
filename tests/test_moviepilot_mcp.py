@@ -50,7 +50,15 @@ def preview_data():
         "success": True,
         "data": {
             "summary": {"total": 1, "success": 1, "failed": 0},
-            "items": [{"source": "/demo.mkv", "source_storage": "demo"}],
+            "items": [
+                {
+                    "source": "/demo.mkv",
+                    "source_storage": "demo",
+                    "success": True,
+                    "target": "/library/demo.mkv",
+                    "target_dir": "/library",
+                }
+            ],
         },
     }
 
@@ -379,6 +387,57 @@ class MoviePilotTests(unittest.TestCase):
             self.assertEqual(self.calls(), [transfer(True)])
             self.assertEqual(self.server.requests[-1][0], "DELETE")
 
+    def test_transfer_identity_target_and_skip_on_every_entry(self):
+        request = transfer(False)
+        body = request["arguments"]["body"]
+        source = body["fileitem"]
+        source.update(fileid="f1", drive_id="d1")
+        body.update(
+            target_path="/library",
+            target_storage="out",
+            media_source="tmdb",
+            media_id="7",
+            season=1,
+            type_name="tv",
+        )
+        preview = api("transfer.file", body={**body, "preview": True})
+        for change in [
+            {"source_item": {**source, "fileid": "f2"}},
+            {"source_item": {**source, "drive_id": "d2"}},
+            {"source_item": {**source, "path": "/other.mkv"}},
+            {"source_item": {**source, "type": "dir"}},
+            {"source_item": None},
+            {"target": "/library-other/demo.mkv"},
+            {"target": "/library/../other/demo.mkv"},
+            {"target_dir": "/other"},
+            {"target_storage": "other"},
+            {"target": None},
+            {"season": 2},
+            {"media_id": "8"},
+            {"type": "电影"},
+            {"overwrite_skipped": True},
+            {"failure_stage": "conflict"},
+            {},
+        ]:
+            for entry in (api_args, call_args, None):
+                with self.subTest(change=change, entry=entry):
+                    data = preview_data()
+                    item = data["data"]["items"][0]
+                    item.update(
+                        source_item=source, target_storage="out", season=1, media_id="7", type="电视剧"
+                    )
+                    item.update(change)
+                    self.server.responses = [message(data)]
+                    if entry:
+                        self.invoke(entry(request), 4 if change else 0)
+                    else:
+                        reply = self.bridge(request)[0]
+                        if change:
+                            self.assertEqual(reply["error"]["code"], -32004)
+                        else:
+                            self.assertIn("result", reply)
+                    self.assertEqual(self.calls(), [preview] if change else [preview, request])
+
     def test_history_confirmation_includes_file_flags_and_id(self):
         for flags, target in [
             ({}, "history:7"),
@@ -420,11 +479,63 @@ class MoviePilotTests(unittest.TestCase):
         plan = self.invoke(["--dry-run", *call_args(request)])
         self.assertEqual(plan["level"], "L2")
         self.assertFalse(self.server.requests)
+        self.server.responses = [message({"success": True, "data": [request["arguments"]["body"]]})]
         self.invoke([*api_args(request), "--confirm", plan["target"]])
-        self.assertEqual(self.calls(), [request])
+        self.assertEqual(
+            self.calls(),
+            [
+                api(
+                    "storage.list",
+                    body={"storage": "demo", "path": "/", "type": "dir"},
+                    query={"keyword": "a.mkv"},
+                ),
+                request,
+            ],
+        )
         request["arguments"]["body"]["path"] = "/b.mkv"
         self.invoke([*api_args(request), "--confirm", plan["target"]], 4)
         self.assertFalse(self.server.requests)
+
+    def test_storage_delete_requires_unique_verified_file(self):
+        item = {"storage": "demo", "type": "file", "path": "/demo/example", "fileid": "f1", "drive_id": "d1"}
+        request = api("storage.delete", body=item)
+        lookup = api(
+            "storage.list",
+            body={"storage": "demo", "type": "dir", "path": "/demo", "drive_id": "d1"},
+            query={"keyword": "example"},
+        )
+        target = self.invoke(["--dry-run", *api_args(request)])["target"]
+        self.assertFalse(self.server.requests)
+        self.invoke(api_args(request), 4)
+        self.assertFalse(self.server.requests)
+        for entry in (api_args, call_args):
+            for data in [
+                [],
+                [item, item],
+                [{**item, "type": "dir"}],
+                [{**item, "storage": "other"}],
+                [{**item, "path": "/other"}],
+                [{**item, "drive_id": "d2"}],
+                [{**item, "fileid": "f2"}],
+                [{k: v for k, v in item.items() if k != "fileid"}],
+                None,
+            ]:
+                self.server.responses = [message({"success": True, "data": data})]
+                self.invoke([*entry(request), "--confirm", target], 4)
+                self.assertEqual(self.calls(), [lookup])
+            for response, code in [
+                (message({"success": True, "data": [item], "tool_result_truncated": True}), 4),
+                (message({"success": True, "data": [item], "collection": {"total_count": 2}}), 4),
+                (message({"success": False}), 1),
+                (403, 3),
+            ]:
+                self.server.responses = [response]
+                self.invoke([*entry(request), "--confirm", target], code)
+                self.assertEqual(self.calls(), [lookup])
+            for outcome, code in [(503, 1), (message({"success": True}), 0)]:
+                self.server.responses = [message({"success": True, "data": [item]}), outcome]
+                self.invoke([*entry(request), "--confirm", target], code)
+                self.assertEqual(self.calls(), [lookup, request])
 
     def test_forbidden_arguments_and_schema_bypass(self):
         bad = [
@@ -569,6 +680,45 @@ class MoviePilotTests(unittest.TestCase):
         preview = self.bridge(transfer(False), flags=["--dry-run"])[0]
         self.assertIn("L1", preview["result"]["content"][0]["text"])
         self.assertFalse(self.server.requests)
+
+    def test_personal_key_next_to_chinese_is_redacted(self):
+        secret = uuid.uuid4().hex
+        text = "个人密钥是" + "mpm_" + secret + "已停用"
+        for response in [message({"line": text}), {"content": [{"type": "text", "text": text}]}]:
+            self.server.responses = [response] * 3
+            for result in (
+                self.invoke(["logs"]),
+                self.invoke(["logs", "--raw"]),
+                self.bridge(tool("read_log", logfile="moviepilot.log")),
+            ):
+                output = json.dumps(result, ensure_ascii=False)
+                self.assertFalse(secret in output)
+                self.assertIn("个人密钥是[REDACTED]已停用", output)
+
+    def test_permission_errors_in_business_and_mcp_results(self):
+        request = api("subscription.update", body={"id": 7, "search_interval": 12})
+        for response in [
+            message({"error": "api_error", "status_code": 403, "message": self.server.secret}),
+            message({"success": False, "error": "api_error", "status_code": 401}),
+            {"isError": True, **message({"error": "api_error", "status_code": 403})},
+            {
+                "isError": True,
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "全局 API_TOKEN 当前在 MCP 入口已禁用写操作和敏感读取，" + self.server.secret,
+                    }
+                ],
+            },
+        ]:
+            for sse in (False, True):
+                self.server.sse = sse
+                self.server.responses = [response] * 3
+                for args in (api_args(request), [*call_args(request), "--raw"]):
+                    self.invoke(args, 3)
+                    self.assertEqual(self.calls(), [request])
+                self.assertEqual(self.bridge(request)[0]["error"]["code"], -32003)
+                self.assertEqual(self.calls(), [request])
 
 
 if __name__ == "__main__":

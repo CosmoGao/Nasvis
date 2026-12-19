@@ -19,7 +19,7 @@ python3 scripts/moviepilot_mcp.py api transfer.file --body '{"fileitem":{"storag
 python3 scripts/moviepilot_mcp.py api transfer.file --body '{"fileitem":{"storage":"sample","type":"file","path":"/demo.mkv"},"media_source":"tmdb","media_id":"7","type_name":"movie","preview":false}' --dry-run
 ```
 
-显式填写 `preview`。核实授权后移除第二条的 `--dry-run`。脚本固定使用 `transfer_type=copy`，不接受移动、批量或清理旧目标。执行前会在同一会话用相同参数再次请求预览，仅切换 `preview`。只有业务成功、摘要恰好一项成功且无失败、源文件匹配才继续。预览缺失、截断、结果不明确或格式变化时停止。通过 `history`、`queue`、`ls` 复核，恢复前先确认原文件保留情况，清理副本另按 L2 处理。
+显式填写 `preview`。核实授权后移除第二条的 `--dry-run`。脚本固定使用 `transfer_type=copy`，不接受移动、批量或清理旧目标。执行前会在同一会话用相同参数再次请求预览，仅切换 `preview`。摘要与明细均须为单项成功。核对源存储、路径及已提供的文件和驱动器 ID，检查目标文件和目录的包含关系。若指定目标目录，两者均须在指定范围内。指定目标存储时，预览必须能回显匹配的存储，缺少该字段的实例无法按指定存储执行。预览缺失、截断、覆盖跳过或身份冲突时停止。通过 `history`、`queue`、`ls` 复核，恢复前先确认原文件保留情况，清理副本另按 L2 处理。
 
 ## 其他 L1 计划
 
@@ -41,7 +41,7 @@ python3 scripts/moviepilot_mcp.py downloader tasks.delete '{"task_id":"demo","de
 python3 scripts/moviepilot_mcp.py api storage.delete --body '{"storage":"sample","path":"/demo.mkv","type":"file"}' --dry-run
 ```
 
-用本轮离线计划中的完整 `target` 作确认值。确认值会对路径等字段做百分号编码，不要自行拼接或重复使用。删历史始终为 L2，只删记录时示例目标为 `history:7`，同时删源文件为 `history:7:src`，同时删目标文件为 `history:7:dest`。删任务也区分是否删除数据。删存储仅允许明确文件，来源若有 `drive_id` 或 `fileid` 须一并核实。无备份、目标不唯一或范围发生变化时停止。用对应列表核验剩余内容，误删仅通过经核实的备份恢复。
+用本轮离线计划中的完整 `target` 作确认值。确认值会对路径等字段做百分号编码，不要自行拼接或重复使用。删历史始终为 L2，只删记录时示例目标为 `history:7`，同时删源文件为 `history:7:src`，同时删目标文件为 `history:7:dest`。删任务也区分是否删除数据。删存储仅允许明确文件，来源若有 `drive_id` 或 `fileid` 须一并核实。确认通过后、发送存储删除前，脚本用 `storage.list` 按完整文件名只读查询父目录。仅在唯一文件的存储、路径和所给 ID 均匹配时删除。目录、重名、列表截断或无权核实都会停止。核对与删除是两次请求，无法防止其间的并发替换。路径存在并发变更风险、无备份或范围发生变化时停止。用对应列表核验剩余内容，误删仅通过经核实的备份恢复。
 
 ## 受限数据库访问
 
