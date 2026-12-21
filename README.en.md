@@ -1,89 +1,154 @@
-# Nasvis
+# Nasvis · Ask your AI assistant about your NAS
 
-[简体中文](README.md) · [Governance skill](skills/nasvis-ops/SKILL.md) · [Handbook in Chinese](https://github.com/CosmoGao/Nasvis/tree/main/methodology) · [Apache-2.0](LICENSE)
+[简体中文](README.md) · [Download Nasvis](https://github.com/CosmoGao/Nasvis/releases) · [What’s new](CHANGELOG.md) · [Apache-2.0](LICENSE)
 
-Nasvis (NAS + Jarvis) helps AI agents operate personal servers, NAS devices, media libraries and cloud drives. Agents locate an asset, check live evidence through the service, assess the risk of a change and verify the outcome.
+**“My movie finished downloading. Why can’t I see it on the TV?”**
 
-**Start with `nasvis-ops`.** This standalone documentation skill includes a [safety checklist](skills/nasvis-ops/references/safety-gates.md) and [worked examples](skills/nasvis-ops/references/workflow-playbooks.md) in Simplified Chinese. Reading or manually installing it requires no credentials or Python. [v0.1.0](CHANGELOG.md) also includes six independent service skills, each with a self-contained Python CLI.
+You could open your download history, look through the media library, then sign in to your NAS to check free space. With Nasvis, you can ask your usual AI assistant to follow the trail for you.
 
-## Try a read-only request
+Nasvis is a collection of skills for AI assistants. Start with the basic skill for a guided checklist. Connect the services you already use and your assistant can look up records, pinpoint where a task stopped and explain what still needs checking.
 
-After installation, start a new session and ask “A media job ran out of space. Use nasvis-ops to identify which assets and evidence to check. Investigate only. Do not clean up anything.”
+> **Try asking**
+>
+> Last night’s movie is missing from my library. Check the download and import history, then look at free space on the destination drive. Just investigate. Leave my files where they are.
+>
+> **A sample reply with MoviePilot and QNAP connected**
+>
+> The download finished. At 10:14 pm, MoviePilot reported that it ran out of space while adding the movie to your library. The destination volume has 3 GB free and the movie is 12 GB. I’d check whether the library points to the right volume first. I left your files untouched.
 
-The agent should consult Rollbook or confirm an alternative source of truth. If a tool is missing, expect the prerequisites, access requirements and manual checks. Live findings require an authorized read-only interface. The governance package alone cannot connect to devices.
+This is an illustration. What your assistant can verify depends on the services you connect and the permissions you grant.
 
-## Install
+## Start with one question
 
-- **Directory** — Copy the complete `skills/<name>/` directory, including `SKILL.md`, `references/` and any `scripts/`.
-- **Single ZIP** — Upload `nasvis-ops-v0.1.0.zip` where supported or extract it and copy the enclosed `nasvis-ops/`. Each service archive listed below also has one entry at `<name>/SKILL.md`.
-- **Suite** — Extract `nasvis-suite-v0.1.0.zip` in full for local batch installation. Run the installer from its root. Do not upload the suite as a single skill.
+1. **Download the basic skill.** Open **Assets** under v0.1.0 on the [downloads page](https://github.com/CosmoGao/Nasvis/releases). Choose `nasvis-ops-v0.1.0.zip` and `SHA256SUMS`. Check your download as shown below. You can install the basic skill by hand without Python, a device account or a key.
+2. **Add it to your assistant.** If your app supports skill uploads, choose the individual ZIP. To install by hand, extract it and copy the whole `nasvis-ops` folder to the location for your app. You can also copy the [basic skill folder](https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops) from the repository.
+3. **Start a new chat and paste this question.**
 
-Get the matching `SHA256SUMS` from a trusted source before importing. With all eight ZIPs in the same directory as the manifest, run `sha256sum -c SHA256SUMS` or `shasum -a 256 -c SHA256SUMS`. For a single download, compare the matching line with the output of PowerShell's `Get-FileHash -Algorithm SHA256 .\nasvis-ops-v0.1.0.zip`.
+> Use nasvis-ops to help me figure out why a downloaded movie is missing from my library. Stay offline. Give me three things to check, where to look and when I can stop.
 
-Use your administrator's configured locations and allowlists where applicable. The table describes installation formats. Verify discovery, references, service scripts and permissions in your client.
+The basic skill gives you a checklist. When you want answers from your own devices, add the relevant service skills below.
 
-| Agent | Single import or directory target | Local installer preset |
-|---|---|---|
-| Multica | Import one directory URL or local ZIP as shown below. Bind the skill to an agent as needed | Import one skill at a time into the workspace |
-| WorkBuddy | Upload one ZIP from the Skills page or copy to `~/.workbuddy/skills/` | `--agent workbuddy` |
-| Claude Code | `~/.claude/skills/` or project `.claude/skills/` | `--agent claude` |
-| Codex | `~/.agents/skills/` or project `.agents/skills/` | `--agent codex` |
-| Cursor | `~/.cursor/skills/` or project `.cursor/skills/` | `--agent cursor` |
-| OpenClaw | Extract the single ZIP and copy the directory into workspace `skills/` or shared `~/.openclaw/skills/` | `--agent openclaw` |
+<details>
+<summary>How do I check a download?</summary>
 
-Choose one Multica command below. Both write to the current workspace. The URL tracks the main branch. Use a verified ZIP to pin a version. Substitute the directory or filename for a service skill.
-
-```sh
-multica skill import --url https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops
-multica skill import --file nasvis-ops-v0.1.0.zip
-```
-
-Both local installers use the bundled `installers/install.py` and Python 3.9+ with only the standard library. Run any one example from the repository or extracted suite. Choose a user preset or pass a skills root with `--dest`. The batch option installs all seven skills in the suite.
+Run the command for your system and compare the result with the line for that ZIP in the same release’s `SHA256SUMS`. Substitute the filename if you chose another package. If the values differ, stop and download the file again.
 
 ```sh
-sh installers/install.sh --agent codex --skill nasvis-ops
-sh installers/install.sh --dest "./demo project/.claude/skills" --all
+# Linux
+sha256sum nasvis-ops-v0.1.0.zip
+# macOS
+shasum -a 256 nasvis-ops-v0.1.0.zip
 ```
 
 ```powershell
-.\installers\install.ps1 -Agent codex -Skill nasvis-ops
-.\installers\install.ps1 -Dest ".\demo project\.claude\skills" -All
+Get-FileHash -Algorithm SHA256 .\nasvis-ops-v0.1.0.zip
 ```
 
-The installer checks all selected skills and destination conflicts before writing. `--all` requires the governance directory and all six service directories. `--skill` checks only the selected skill. Each skill needs `SKILL.md`. Governance also needs both references, and each service needs its own script and reference. If a required file is missing, empty or contains only whitespace, the installer identifies it, exits with a nonzero status and leaves the destination unchanged.
+</details>
 
-After these checks pass, the installer creates missing destination directories and skips identical copies. File conflicts, local edits, symbolic links and reparse points cause the checks to fail. Review differences and back up the old copy outside the skills directory before upgrading. Installation is offline and leaves credentials and shell startup files alone.
+<details>
+<summary>Where do I install it in Multica, WorkBuddy, Claude Code, Codex, Cursor or OpenClaw?</summary>
 
-## Service packages and prerequisites
+| Assistant | Add one skill |
+|---|---|
+| Multica | Import one ZIP or one skill directory URL into your workspace, then bind the skill to your assistant |
+| WorkBuddy | Choose Skills → Add skill → Upload skill and select one ZIP, or copy the folder to `~/.workbuddy/skills/` |
+| Claude Code | Copy to `~/.claude/skills/` or your project’s `.claude/skills/` |
+| Codex | Copy to `~/.agents/skills/` or your project’s `.agents/skills/` |
+| Cursor | Copy to `~/.cursor/skills/` or your project’s `.cursor/skills/` |
+| OpenClaw | Copy to your workspace’s `skills/` or the shared `~/.openclaw/skills/` directory |
 
-Follow the links to each `SKILL.md`. Service CLIs require only the Python 3.9+ standard library. From the selected skill directory, check `version` and `doctor`, for example `python3 scripts/pve_cli.py version`. With no configuration, `doctor` exits with code 2 and suggests a fix. Once configured, it may contact the service. MoviePilot requires `doctor --remote` for remote checks.
+Open the copied skill folder. You should see `SKILL.md` immediately. Keep the accompanying references and scripts. On a managed system, follow your administrator’s guidance on locations and permissions.
 
-| Skill | Single ZIP | Required service and interface |
+If you use the Multica command line, choose **one** of these commands. Both write to your current workspace. The first imports the ZIP you checked. The second follows the main branch.
+
+```sh
+multica skill import --file nasvis-ops-v0.1.0.zip
+multica skill import --url https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops
+```
+
+</details>
+
+## What would you like help with?
+
+Choose the packages you need from the same release and install them like the basic skill. Follow the service links for setup and permissions. The individual skill guides are in Chinese.
+
+| Try asking | Service you use | Download |
 |---|---|---|
-| [moviepilot-mcp](skills/moviepilot-mcp/SKILL.md) | `nasvis-moviepilot-mcp-v0.1.0.zip` | MoviePilot v3 with MCP enabled and an API key |
-| [qnap-mcp](skills/qnap-mcp/SKILL.md) | `nasvis-qnap-mcp-v0.1.0.zip` | QNAP NAS with an MCP service and API key |
-| [pve](skills/pve/SKILL.md) | `nasvis-pve-v0.1.0.zip` | Proxmox VE REST API and a scoped API token |
-| [portainer](skills/portainer/SKILL.md) | `nasvis-portainer-v0.1.0.zip` | Portainer 2.x REST API, an accessible endpoint and API key |
-| [rollbook](skills/rollbook/SKILL.md) | `nasvis-rollbook-v0.1.0.zip` | Separately deployed [Rollbook](https://github.com/CosmoGao/rollbook) v0.15.0+, initially with read access |
-| [115deck](skills/115deck/SKILL.md) | `nasvis-115deck-v0.1.0.zip` | Separately deployed [115Deck](https://github.com/CosmoGao/115deck) v0.3.0+ with MCP and a scoped key. No administrator session fallback |
+| Where did this movie end up? Did the import fail? | [MoviePilot v3](skills/moviepilot-mcp/SKILL.md) | `nasvis-moviepilot-mcp-v0.1.0.zip` |
+| Which volume is almost full? How did last night’s backup go? | [QNAP](skills/qnap-mcp/SKILL.md) | `nasvis-qnap-mcp-v0.1.0.zip` |
+| Which snapshots does this virtual machine have before I upgrade? | [Proxmox VE](skills/pve/SKILL.md) | `nasvis-pve-v0.1.0.zip` |
+| My app went offline again. Check the container and recent errors. | [Portainer 2.x](skills/portainer/SKILL.md) | `nasvis-portainer-v0.1.0.zip` |
+| Which machine runs this service? What else does it depend on? | [Rollbook](skills/rollbook/SKILL.md) | `nasvis-rollbook-v0.1.0.zip` |
+| List recent sync conflicts. Leave retries to me. | [115Deck](skills/115deck/SKILL.md) | `nasvis-115deck-v0.1.0.zip` |
 
-Desktop agents may miss shell variables. Use the [default](examples/env.example) or [profile](examples/profiles.env.example) template in a protected local copy. Credentials come from the process environment first, then explicit `--env-file`, profile file, service file and global `env`. Unix defaults to `~/.config/nasvis/` with user-owned files of mode `0600`. Windows prefers `%APPDATA%\nasvis` with restricted ACLs. Missing configuration for an explicit `--profile` exits with code 2 without falling back to the default site. Keep secrets out of arguments, chats, projects and skills.
+### Look up a real record with MoviePilot
 
-## Changes
+1. Add the MoviePilot skill. The computer or server running your assistant needs Python 3.9 or later. The service skills use only the standard library.
+2. Enable MCP in MoviePilot v3 so your assistant can query it. Create a read-only key and save the address and key locally as described below.
+3. Start a new chat and ask **“Check my five most recent MoviePilot imports. Which ones failed and why? Read only.”** If access is limited, ask what permission is missing. Keep the key out of chat.
 
-L0 is read-only. For L1, preview the exact change, explain its impact and recovery plan, and verify specific authorization. For L2, also identify each target, backup status and irreversible risks. Obtain a second confirmation in the current conversation turn and recheck the target. Leave sensitive administration to a human. Never manipulate underlying files to bypass a service. Check both the task and actual state, then propose redacted persistent changes to Rollbook with authorization.
+<details>
+<summary>Where do I put service addresses and keys?</summary>
 
-## Validate and package from source
+Create a file named `env` under the account running the assistant. On macOS and Linux, use `~/.config/nasvis/env`. Your account must own the file with permissions set to `0600`. On Windows, use `%APPDATA%\nasvis\env` and restrict access to your account. Keep it outside project and skill folders.
 
-Use Python 3.10+ in the repository with empty output directories. Package names above describe local builds. They do not imply a published release. Check the archives against `SHA256SUMS` before importing.
+Copy just the lines you need from the [settings template](examples/env.example). Replace the placeholders with your own values in that private file. For MoviePilot, use these two lines.
+
+```dotenv
+MP_URL=https://media.example.invalid
+MP_API_KEY=REPLACE_ME
+```
+
+QNAP also needs MCP. Proxmox VE and Portainer need an access token or API key with the right permissions. Run [Rollbook](https://github.com/CosmoGao/rollbook) v0.15.0+ or [115Deck](https://github.com/CosmoGao/115deck) v0.3.0+ separately if you use them. For 115Deck, use a scoped key. Administrator sessions are unsupported.
+
+For multiple sites, see the [profile examples](examples/profiles.env.example). Settings come from the assistant’s environment first, followed by an explicitly selected file, site file, service file and global `env`. A missing profile stops the request to avoid connecting to the default site by mistake.
+
+</details>
+
+## You decide what changes
+
+- **Just looking?** Ask for a read-only check. Your assistant should tell you which records it saw, when it checked and where the gaps are, then stop.
+- **Planning a change?** Try “Preview who would be affected if we restarted this container. Wait for me before doing anything.” Review the target, impact and recovery plan before authorizing the action. Afterwards, check that the service has actually recovered.
+- **Deleting something or taking another high-risk action?** Check each target, its backups and what could be lost permanently. Confirm again in the current exchange. Leave account and permission changes to an administrator.
+
+See the [worked examples](skills/nasvis-ops/references/workflow-playbooks.md) and [checklist](skills/nasvis-ops/references/safety-gates.md) for more detail.
+
+## Common questions
+
+**My assistant can’t find the skill.** Check for an extra folder around the extracted skill. Make sure your assistant has it enabled, then start a new chat. In Multica, check the workspace binding too.
+
+**I get advice but no device data.** Check that you installed the service skill, that the assistant can reach the service and that it has read access. Ask it to run the skill’s `doctor` check. This may contact a configured service. MoviePilot checks locally by default and needs `doctor --remote` for remote diagnostics.
+
+**Can I install everything together?** Choose `nasvis-suite-v0.1.0.zip` for all seven skills, examples and installers. Extract it in full for local installation. For an app’s single-skill upload, choose an individual package.
+
+<details>
+<summary>Install the full suite, upgrade or verify from source</summary>
+
+The local installers need Python 3.9+. Run the appropriate command from the extracted suite or repository root. Replace `codex` with `claude`, `cursor`, `openclaw` or `workbuddy` as needed.
+
+```sh
+sh installers/install.sh --agent codex --all
+```
+
+```powershell
+.\installers\install.ps1 -Agent codex -All
+```
+
+For just the basic skill, replace `--all` with `--skill nasvis-ops` or use `-Skill nasvis-ops` in PowerShell. For a custom skills directory, replace the agent option with `--dest` or `-Dest` and the directory path.
+
+The installer checks the selected files before writing. Missing or blank instructions, scripts or references and conflicts with an existing copy stop installation. Identical copies are skipped. Before upgrading, compare changes and back up the old copy outside the skills directory.
+
+To verify from source, use Python 3.10+ in the repository with an empty output directory. The `--tag` option only checks the version. It leaves Git tags untouched.
 
 ```sh
 python3 tools/build_skills.py --check
 python3 tools/validate.py
 python3 -m unittest discover -s tests
-python3 tools/package_release.py --skill nasvis-ops --output dist/one
 python3 tools/package_release.py --tag v0.1.0 --output dist/all
 (cd dist/all && sha256sum -c SHA256SUMS)
 ```
 
-`--tag` compares version strings without modifying Git. The tests run the extracted CLIs, check import formats and install the suite in a temporary directory. They leave live workspaces untouched. Pull requests run checks only. After an authorized stable tag is created, the release workflow repeats the three-platform checks, verifies the version, tag target and checksums, then publishes eight ZIPs and the manifest.
+</details>
+
+[Basic skill guide](skills/nasvis-ops/SKILL.md) · [Operations handbook](https://github.com/CosmoGao/Nasvis/tree/main/methodology) · [Report an issue](https://github.com/CosmoGao/Nasvis/issues)
