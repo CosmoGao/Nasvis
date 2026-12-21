@@ -1,89 +1,154 @@
-# Nasvis
+# Nasvis · 让 AI 帮你照看 NAS
 
-[English](README.en.md) · [治理 Skill](skills/nasvis-ops/SKILL.md) · [方法论手册](https://github.com/CosmoGao/Nasvis/tree/main/methodology) · [Apache-2.0](LICENSE)
+[English](README.en.md) · [下载 Nasvis](https://github.com/CosmoGao/Nasvis/releases) · [更新记录](CHANGELOG.md) · [Apache-2.0](LICENSE)
 
-Nasvis（NAS + Jarvis）帮助 AI Agent 管理个人服务器、NAS、媒体库和网盘。它把一次运维请求拆成可核实的步骤，先定位资产，再用服务原生接口核对事实，按风险决定能否执行，最后复核实际结果。
+**“电影明明下载好了，为什么电视上还看不到？”**
 
-**建议从 `nasvis-ops` 开始。** 这是纯文档治理 Skill，包含[分级检查表](skills/nasvis-ops/references/safety-gates.md)和[工作案例](skills/nasvis-ops/references/workflow-playbooks.md)。无需账号、凭据或 Python 即可阅读和手动安装。[v0.1.0](CHANGELOG.md) 另有六个独立服务 Skill，每个都自带单文件 CLI。
+以前，你可能会先翻下载记录，再看媒体库，最后打开 NAS 查剩余空间。有了 Nasvis，你可以把这个问题直接交给常用的 AI 助手。
 
-## 先试一个只读问题
+Nasvis 是一套给 AI 助手用的技能（Skill）。装上基础包，助手就能带你一步步排查。接入你正在用的服务后，它还能帮你查记录、找出卡在哪一步，并告诉你哪些地方还需要确认。
 
-安装后在新会话中试问「媒体任务提示空间不足。请用 nasvis-ops 列出应先核实的资产和证据，只做排查，不清理。」
+> **你可以这样问**
+>
+> 昨晚下载的电影还没出现在媒体库里。帮我看下下载和整理记录，再查查目标盘的空间。只查原因，别移动或删除文件。
+>
+> **接入 MoviePilot 和 QNAP 后，一种可能的回答**
+>
+> 下载已完成。昨晚 22:14，MoviePilot 把电影放进媒体库时提示空间不足。目标卷只剩 3 GB，这部电影有 12 GB。建议先确认媒体库选对了存储卷。我没有改动任何文件。
 
-Agent 应先查 Rollbook 或确认事实来源。缺少工具时，它会说明需要的服务、权限和人工核查步骤。只有已接入获授权的只读接口才可报告实测结论。安装治理包不会自动连接设备。
+以上是示例。实际能查到什么，取决于你接入的服务和授予的权限。
 
-## 选择安装方式
+## 第一次用，先试一个问题
 
-- **单目录**可直接复制仓库中的 `skills/<名称>/`。保留 `SKILL.md`、`references/` 和服务包的 `scripts/`。
-- **单包**含一个 `<名称>/SKILL.md` 入口，可直接上传或解压后复制整个目录。治理包为 `nasvis-ops-v0.1.0.zip`，六个服务包见下表。
-- **套件** `nasvis-suite-v0.1.0.zip` 供本地批量安装。完整解压后在套件根目录运行安装器。不要把套件当单个 Skill 上传。
+1. **下载基础包。** 在 [下载页](https://github.com/CosmoGao/Nasvis/releases) 展开 v0.1.0 的 **Assets**，选 `nasvis-ops-v0.1.0.zip` 和校验文件 `SHA256SUMS`。先按下方说明核对文件。手动安装基础包无需 Python、设备账号或密钥。
+2. **装到你的 AI 助手里。** 支持上传技能的客户端可以直接选单个 ZIP。手动复制时，解压后把整个 `nasvis-ops` 文件夹放到对应位置。也可以直接从仓库复制[基础包目录](https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops)。
+3. **新开一次对话，复制这句话。**
 
-导入前从可信来源取得同版本的 `SHA256SUMS`。下载齐八个 ZIP 后在清单所在目录用 `sha256sum -c SHA256SUMS` 或 `shasum -a 256 -c SHA256SUMS` 逐个检查。仅下载单包时，可用 PowerShell 的 `Get-FileHash -Algorithm SHA256 .\nasvis-ops-v0.1.0.zip` 与对应行比对。
+> 请用 nasvis-ops 帮我排查“下载完成但媒体库找不到电影”。先不连接设备，给我三步检查清单，每一步告诉我去哪儿看、看到什么就可以停。
 
-受管环境以管理员指定的目录和允许列表为准。导入后在客户端确认入口、参考资料和服务脚本可见。下表给出目录和格式要求，客户端识别与权限需在目标环境核实。
+只装基础包时，你会得到一份排查清单。想看自家设备的实际情况，再按需加装下方的服务包。
 
-| Agent | 单项导入或手动放置 | 仓库或套件安装器参数 |
-|---|---|---|
-| Multica | 按下例选单目录 URL 或本地单包。导入后按需绑定到 Agent | 每次导入一个 Skill，不能靠本地复制完成工作区导入 |
-| WorkBuddy | 在技能页选择「添加技能 → 上传技能」并选单包，或复制到 `~/.workbuddy/skills/` | `--agent workbuddy` |
-| Claude Code | 复制到 `~/.claude/skills/` 或项目 `.claude/skills/` | `--agent claude` |
-| Codex | 复制到 `~/.agents/skills/` 或项目 `.agents/skills/` | `--agent codex` |
-| Cursor | 复制到 `~/.cursor/skills/` 或项目 `.cursor/skills/` | `--agent cursor` |
-| OpenClaw | 解压单包，复制到工作区 `skills/` 或本机共享目录 `~/.openclaw/skills/` | `--agent openclaw` |
+<details>
+<summary>怎么核对下载的文件？</summary>
 
-以下 Multica 命令任选其一，均会写入当前工作区。URL 跟随主干，需要固定版本时用已核验的单包。服务包替换末尾目录名或文件名。
-
-```sh
-multica skill import --url https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops
-multica skill import --file nasvis-ops-v0.1.0.zip
-```
-
-本地安装的两个入口都使用随附的 `installers/install.py`，需要 Python 3.9+ 标准库。选择一个用户级目标或用 `--dest` 指定技能根目录。以下命令各自独立，`--all` 安装套件中的七项 Skill。
+用下面对应系统的命令查看 ZIP 的校验值，与同一版本 `SHA256SUMS` 中同名文件那一行比对。下载其他包时换成对应文件名。结果不一致就停止安装，重新下载。
 
 ```sh
-sh installers/install.sh --agent codex --skill nasvis-ops
-sh installers/install.sh --dest "./demo project/.claude/skills" --all
+# Linux
+sha256sum nasvis-ops-v0.1.0.zip
+# macOS
+shasum -a 256 nasvis-ops-v0.1.0.zip
 ```
 
 ```powershell
-.\installers\install.ps1 -Agent codex -Skill nasvis-ops
-.\installers\install.ps1 -Dest ".\demo project\.claude\skills" -All
+Get-FileHash -Algorithm SHA256 .\nasvis-ops-v0.1.0.zip
 ```
 
-安装器在写入前检查所有选中项和目标冲突。`--all` 要求治理和六项服务的目录齐全，`--skill` 只检查指定项。每项都须有 `SKILL.md`，治理包须有两份引用，服务包须有对应的脚本和引用。必需文件缺失、为空或只有空白时，安装器会指出缺件，返回非零退出码，目标目录保持原状。
+</details>
 
-预检通过后，安装器会创建缺失的目标目录，跳过内容相同的安装。文件冲突、本地改动、符号链接或重解析点会使预检失败。升级前请核对差异并把旧版备份到技能目录之外。安装器不下载服务、不写凭据、不改 shell 启动文件。
+<details>
+<summary>Multica、WorkBuddy、Claude Code、Codex、Cursor 和 OpenClaw 分别怎么装？</summary>
 
-## 服务单包和前置条件
+| 你用的助手 | 安装一个技能 |
+|---|---|
+| Multica | 将一个 ZIP 或单个技能目录的网址导入工作区，再把技能绑定到你用的助手 |
+| WorkBuddy | 打开「技能 → 添加技能 → 上传技能」，选择单个 ZIP，也可复制到 `~/.workbuddy/skills/` |
+| Claude Code | 复制到 `~/.claude/skills/`，仅当前项目使用时放进项目的 `.claude/skills/` |
+| Codex | 复制到 `~/.agents/skills/`，仅当前项目使用时放进项目的 `.agents/skills/` |
+| Cursor | 复制到 `~/.cursor/skills/`，仅当前项目使用时放进项目的 `.cursor/skills/` |
+| OpenClaw | 复制到工作区的 `skills/` 或本机的 `~/.openclaw/skills/` |
 
-点击名称查看对应的 `SKILL.md`。服务 CLI 仅需 Python 3.9+ 标准库。在该 Skill 目录运行 `version` 和 `doctor`，例如 `python3 scripts/pve_cli.py version`。缺配置时 `doctor` 返回 2 并给出修复建议，配置后可能连接目标服务。MoviePilot 需显式使用 `doctor --remote` 才做远程诊断。
+手动复制后，打开技能文件夹就应看到 `SKILL.md`，请保留旁边的参考资料和脚本。团队环境请按管理员指定的位置和权限安装。
 
-| Skill | 单包 | 需要的服务与接口 |
+使用 Multica 命令行时，下面两条任选一条，都会写入当前工作区。第一条导入已核对的版本，第二条跟随仓库主分支。
+
+```sh
+multica skill import --file nasvis-ops-v0.1.0.zip
+multica skill import --url https://github.com/CosmoGao/Nasvis/tree/main/skills/nasvis-ops
+```
+
+</details>
+
+## 你想让助手帮什么忙？
+
+在同一下载页选用得上的包，安装方式和基础包一样。点击服务名可查看它的连接方法和权限要求。
+
+| 试着这样问 | 已经在用的服务 | 对应下载文件 |
 |---|---|---|
-| [moviepilot-mcp](skills/moviepilot-mcp/SKILL.md) | `nasvis-moviepilot-mcp-v0.1.0.zip` | MoviePilot v3，启用 MCP 与 API Key |
-| [qnap-mcp](skills/qnap-mcp/SKILL.md) | `nasvis-qnap-mcp-v0.1.0.zip` | QNAP NAS 上可用的 MCP 服务与 API Key |
-| [pve](skills/pve/SKILL.md) | `nasvis-pve-v0.1.0.zip` | Proxmox VE REST API 与限定范围的 API Token |
-| [portainer](skills/portainer/SKILL.md) | `nasvis-portainer-v0.1.0.zip` | Portainer 2.x REST API、有效端点和 API Key |
-| [rollbook](skills/rollbook/SKILL.md) | `nasvis-rollbook-v0.1.0.zip` | 另行部署 [Rollbook](https://github.com/CosmoGao/rollbook) v0.15.0+，从只读 Key 开始 |
-| [115deck](skills/115deck/SKILL.md) | `nasvis-115deck-v0.1.0.zip` | 另行部署 [115Deck](https://github.com/CosmoGao/115deck) v0.3.0+，使用 MCP 和分级 Key，禁止管理员会话回退 |
+| 这部电影整理到哪儿了？有没有失败记录？ | [MoviePilot v3](skills/moviepilot-mcp/SKILL.md) | `nasvis-moviepilot-mcp-v0.1.0.zip` |
+| 哪个存储卷快满了？昨晚的备份任务状态怎么样？ | [QNAP](skills/qnap-mcp/SKILL.md) | `nasvis-qnap-mcp-v0.1.0.zip` |
+| 升级前，帮我看看这台虚拟机有哪些快照。 | [Proxmox VE](skills/pve/SKILL.md) | `nasvis-pve-v0.1.0.zip` |
+| 这个服务又掉线了，帮我看看容器状态和最近的报错。 | [Portainer 2.x](skills/portainer/SKILL.md) | `nasvis-portainer-v0.1.0.zip` |
+| 这项服务装在哪台机器上？还依赖哪些服务？ | [Rollbook 清册](skills/rollbook/SKILL.md) | `nasvis-rollbook-v0.1.0.zip` |
+| 最近哪些文件同步冲突了？先列出来，别重试。 | [115Deck](skills/115deck/SKILL.md) | `nasvis-115deck-v0.1.0.zip` |
 
-桌面 Agent 可能不继承终端变量。参考[默认配置](examples/env.example)和[多站点配置](examples/profiles.env.example)，只在受保护的本机副本中填值。进程环境优先，其后为显式 `--env-file`、站点文件、服务文件和全局 `env`。Unix 默认目录为 `~/.config/nasvis/`，文件须本人持有且权限 `0600`。Windows 优先用 `%APPDATA%\nasvis` 并限制 ACL。显式 `--profile` 缺配置时返回 2，不会回退到默认站点。不要把密钥放在命令、聊天、项目或 Skill 内。
+### 以 MoviePilot 为例，查一次真实记录
 
-## 变更边界
+1. 给助手装好 MoviePilot 服务包。在运行助手的电脑或服务器上准备 Python 3.9 或更高版本，无需另装第三方库。
+2. 在 MoviePilot v3 中开启 MCP（供助手访问服务的接口），为查询创建一个只读密钥。按下方说明把服务地址和密钥保存在本机。
+3. 新开对话，问 **“请用 MoviePilot 查最近 5 条整理记录，告诉我哪些失败了、原因是什么。只查询。”** 如果权限不足，请让助手列出还缺什么，别把密钥发到聊天里。
 
-L0 只读。L1 先预览、说明影响与恢复方案并核实具体授权。L2 另须逐项说明备份和不可逆风险，取得本轮二次确认并核验目标。高敏管理操作交管理员人工处理。不得绕过服务直接改文件。执行后核验任务和业务状态，持久变更按授权向 Rollbook 提交脱敏提案。
+<details>
+<summary>服务地址和密钥放在哪里？</summary>
 
-## 从源码验证与打包
+在运行助手的用户账号下新建名为 `env` 的文件。macOS 和 Linux 用 `~/.config/nasvis/env`，文件须归本人所有、权限设为 `0600`。Windows 用 `%APPDATA%\nasvis\env`，只允许本人访问。不要放在项目或技能目录里。
 
-以下命令仅在仓库中运行，需要 Python 3.10+，输出目录须为空。上述包名为本地构建示例，不表示已发布。导入前用 `SHA256SUMS` 核对包的完整性。
+从[配置示例](examples/env.example)只复制需要的几行，在本机文件里换成自己的地址和密钥。例如 MoviePilot 用下面两行。
+
+```dotenv
+MP_URL=https://media.example.invalid
+MP_API_KEY=REPLACE_ME
+```
+
+QNAP 也需要启用 MCP。Proxmox VE 和 Portainer 需要相应的访问令牌或密钥。[Rollbook](https://github.com/CosmoGao/rollbook) 需另行部署 v0.15.0+，[115Deck](https://github.com/CosmoGao/115deck) 需另行部署 v0.3.0+ 并使用分级密钥，不能用管理员登录会话代替。
+
+管理多台设备时，参考[多站点示例](examples/profiles.env.example)。优先读取助手进程的环境变量，其次是显式指定的文件、站点文件、服务文件和全局 `env`。指定站点缺少配置时会停止，避免连到默认设备。
+
+</details>
+
+## 哪些事由你决定？
+
+- **只想查原因**，就说“只读排查”。助手应列出查过的记录、时间和还不能确定的地方，查完就停。
+- **准备做改动**，可以先说“预览一下重启这个容器会影响谁，先别执行”。确认对象、影响和恢复办法后，再授权执行。完成后还要查服务是否真的恢复。
+- **涉及删除等高风险操作**，需要逐项核对目标、备份和不可恢复的后果，并在本轮再次确认。账号和权限管理留给管理员。
+
+更多例子见[排查和变更案例](skills/nasvis-ops/references/workflow-playbooks.md)与[操作前检查表](skills/nasvis-ops/references/safety-gates.md)。
+
+## 常见问题
+
+**助手找不到刚装的技能？** 检查文件夹有没有多套一层，确认当前助手已启用该技能，然后新开对话。使用 Multica 时还要检查工作区绑定。
+
+**能给建议，却查不到设备？** 确认对应服务包已安装、助手所在环境能访问该服务，并有读取权限。可让助手运行该包的 `doctor` 检查配置。配置后诊断可能联网，MoviePilot 默认只查本地，远程诊断需用 `doctor --remote`。
+
+**想一次装齐？** 选 `nasvis-suite-v0.1.0.zip`，它包含七个技能、示例和安装工具。完整解压后在本地使用。客户端的单技能上传入口只接受单包。
+
+<details>
+<summary>整套安装、升级与从源码验证</summary>
+
+本地安装工具需要 Python 3.9+。在解压后的套件根目录或仓库根目录运行。以下以 Codex 为例，可将 `codex` 换为 `claude`、`cursor`、`openclaw` 或 `workbuddy`。
+
+```sh
+sh installers/install.sh --agent codex --all
+```
+
+```powershell
+.\installers\install.ps1 -Agent codex -All
+```
+
+只装基础包时把 `--all` 换为 `--skill nasvis-ops`，PowerShell 使用 `-Skill nasvis-ops`。自定义目录可用 `--dest` 或 `-Dest` 替换助手选项。
+
+安装工具会先检查所选文件。缺少必要的说明、脚本或引用，文件为空，或与已有安装冲突时，会在写入前停止。相同版本且内容一致会跳过。升级前先比较差异，把旧版备份到技能目录之外。
+
+从源码验证需要在仓库中使用 Python 3.10+ 和空的输出目录。下面的 `--tag` 只核对版本，不创建标签。
 
 ```sh
 python3 tools/build_skills.py --check
 python3 tools/validate.py
 python3 -m unittest discover -s tests
-python3 tools/package_release.py --skill nasvis-ops --output dist/one
 python3 tools/package_release.py --tag v0.1.0 --output dist/all
 (cd dist/all && sha256sum -c SHA256SUMS)
 ```
 
-`--tag` 只比对版本，不操作 Git。预检从单包解压验证各 CLI、检查导入格式并在临时目录安装套件，不调用真实客户端导入。PR 只做预检。获准创建正式版本标签后，发布工作流会重跑三平台检查，核对版本、标签指向和校验清单后发布八个 ZIP 与清单。
+</details>
+
+[基础包使用说明](skills/nasvis-ops/SKILL.md) · [运维手册](https://github.com/CosmoGao/Nasvis/tree/main/methodology) · [反馈问题](https://github.com/CosmoGao/Nasvis/issues)
